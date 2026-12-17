@@ -1,0 +1,31 @@
+[package]
+name = "tc-ui"
+version = "1.0.0"
+edition = "2024"
+description = "Host UI and CLI for the Thermocouple Prototype, over USB or ST-Link (SWD)"
+publish = false
+
+[lib]
+name = "tc_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tc-ui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui_plot = "0.34"
+image = { version = "0.25", default-features = false, features = ["png"] }
+probe-rs = "0.32"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+sha2 = "0.10"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""
+Build, flash, test and package helper for the Thermocouple Prototype (STM32U535).
+
+Everything lives in internal flash: the LaunchCore bootloader at 0x08000000 and
+the application in slot A (0x08008000) or B (0x08040000). One ST-Link on J5 is
+enough for flashing, the hardware test, live data and updates; USB is optional.
+
+Signing: Debug builds a no-sign bench bootloader and unsigned images. Release
+builds a signing bootloader and signs both images with the SEDS team key, asking
+for its passphrase once per build. --sign / --no-sign override this.
+
+Examples
+  ./build.py hwtest --all --run          # test a new board before anything else
+  ./build.py hwtest --adc --input --run  # ... or one part at a time (hwtest -h lists them)
+  ./build.py flash                       # build, then bootloader + application over SWD
+  ./build.py flash --dry-run             # print the commands, touch nothing
+  ./build.py ui                          # the desktop UI
+  ./build.py ui -- -t swd monitor        # its command line
+  ./build.py ota --swd                   # update through the running firmware, over SWD
+  ./build.py ota --port /dev/cu.usbmodem1201
+  ./build.py build --release --app-version 1.2.0
+  ./build.py test
+  ./build.py clean
+
+Only Python's standard library is needed.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+REPO_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import hwtest  # noqa: E402
+import stlink  # noqa: E402
+from lc_formats import FormatError, parse_image_header  # noqa: E402
+
+PROJECT = "Thermocouple-Prototype"
+BOOTLOADER_BIN = f"{PROJECT}Bootloader.bin"
+FACTORY = f"{PROJECT}.factory.bin"
+SLOT_IMAGES = {slot: f"{PROJECT}.slot{slot}.launchcore.img" for slot in "AB"}
+PACKAGE = f"{PROJECT}.tcfw"
+ARTIFACTS = (BOOTLOADER_BIN, *SLOT_IMAGES.values(), FACTORY, PACKAGE)
+CUBECLT_GCC_GLOB = "/opt/ST/STM32CubeCLT_*/GNU-tools-for-STM32/bin"
+UI_DIR = REPO_ROOT / "ui"
+
+# Rollback test images must reset before the earliest link-up confirmation,
+# BOOT_CONFIRM_LINK_MIN_MS in App/Inc/boot_confirm.h.
+TEST_CRASH_MIN_MS = 1000
+TEST_CRASH_MAX_MS = 4999
+
+
+@dataclass(frozen=True)
+class UI:
+    emoji: str = "auto"  # auto | on | off
+
+    def say(self, kind: str, msg: str) -> None:
+        fancy = self.emoji == "on" or (
+            self.emoji == "auto" and "utf" in (sys.stdout.encoding or "").lower() and sys.stdout.isatty())
+        symbols = ({"ok": "✅", "warn": "⚠️ ", "err": "❌", "run": "▶️ ", "info": "ℹ️ "} if fancy else
+                   {"ok": "[OK]", "warn": "[WARN]", "err": "[ERR]", "run": "[RUN]", "info": "[INFO]"})
+        print(f"{symbols[kind]} {msg}", flush=True)
+
+
+class FriendlyError(RuntimeError):
+    pass
+
+
+def run(ui: UI, cmd: list, cwd: Optional[Path] = None, env: Optional[dict] = None) -> None:
+    ui.say("run", " ".join(shlex.quote(str(c)) for c in cmd))
+    try:
+        code = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env).returncode
+    except FileNotFoundError:
+        raise FriendlyError(f"Command not found: {cmd[0]}\nMake sure it is installed and on PATH.")
+    if code:
+        raise FriendlyError(f"{Path(str(cmd[0])).name} failed (exit {code}). See the output above.")
+
+
+# ------------------------------------------------------------------ flash map
+
+@dataclass(frozen=True)
+class Layout:
+    """Literals of Bootloader/board_config.h."""
+    flash_base: int
+    slot_a: int
+    slot_b: int
+    metadata0: int
+    metadata1: int
+    persist: int
+    persist_size: int
+    swd_link: int
+
+
+def load_layout(path: Path = REPO_ROOT / "Bootloader" / "board_config.h") -> Layout:
+    text = path.read_text(encoding="utf-8")
+
+    def macro(name: str) -> int:
+        found = re.findall(rf"(?m)^[ \t]*#define[ \t]+{name}[ \t]+(0x[0-9A-Fa-f]+|[0-9]+)[uUlL]*[ \t]*(?:/[/*].*)?$", text)
+        if len(found) != 1:
+            raise FriendlyError(f"{path.name} must define {name} exactly once, as a number")
+        return int(found[0], 0)
+
+    return Layout(macro("LAUNCHCORE_INTERNAL_FLASH_BASE"), macro("BOARD_SLOT_A_BASE"), macro("BOARD_SLOT_B_BASE"),
+                  macro("BOARD_METADATA0_BASE"), macro("BOARD_METADATA1_BASE"), macro("BOARD_PERSIST_BASE"),
+                  macro("BOARD_PERSIST_SIZE"), macro("BOARD_RAM_SWD_LINK"))
+
+
+# ---------------------------------------------------------------------- build
+
+@dataclass
+class BuildOptions:
+    build_type: str = "Debug"
+    app_version: Optional[str] = None
+    bootloader_version: Optional[int] = None
+    sign: Optional[bool] = None  # None: Debug unsigned, Release signed
+    signing_key: Optional[Path] = None
+    public_keys: list = field(default_factory=list)
+    watchdog: bool = True
+    test_crash_after_ms: int = 0
+    generator: str = "Ninja"
+    toolchain: Optional[Path] = None
+
+    @property
+    def build_dir(self) -> Path:
+        return REPO_ROOT / "build" / self.build_type
+
+    @property
+    def signing(self) -> bool:
+        return self.build_type != "Debug" if self.sign is None else self.sign
+
+
+def toolchain_file(given: Optional[Path]) -> Path:
+    return given or REPO_ROOT / "cmake" / "gcc-arm-none-eabi.cmake"
+
+
+def options_from_args(args: argparse.Namespace) -> BuildOptions:
+    def file_of(flag: str, text: Optional[str]) -> Optional[Path]:
+        if not text:
+            return None
+        path = Path(text).expanduser().resolve()
+        if not path.is_file():
+            raise FriendlyError(f"{flag} {path} does not exist")
+        return path
+
+    version = args.app_version
+    if version is not None and not (re.fullmatch(r"\d+\.\d+\.\d+", version) and
+                                    all(int(part) <= 255 for part in version.split("."))):
+        raise FriendlyError(f"--app-version {version!r} must be MAJOR.MINOR.PATCH, each at most 255")
+    if args.bootloader_version is not None and args.bootloader_version < 3:
+        raise FriendlyError("--bootloader-version must be 3 or more (LaunchCore 3.0)")
+    crash = args.test_crash_after_ms
+    if crash and not TEST_CRASH_MIN_MS <= crash <= TEST_CRASH_MAX_MS:
+        raise FriendlyError(f"--test-crash-after-ms must be {TEST_CRASH_MIN_MS}..{TEST_CRASH_MAX_MS}, "
+                            "so that it crashes before it confirms itself")
+    if (args.signing_key or args.public_key) and args.sign is False:
+        raise FriendlyError("--signing-key and --public-key do not go with --no-sign")
+    return BuildOptions(
+        build_type="Release" if args.release else "Debug", app_version=version,
+        bootloader_version=args.bootloader_version, sign=args.sign,
+        signing_key=file_of("--signing-key", args.signing_key),
+        public_keys=[file_of("--public-key", path) for path in args.public_key or []],
+        watchdog=not args.no_watchdog, test_crash_after_ms=crash, generator=args.generator,
+        toolchain=file_of("--toolchain", args.toolchain))
+
+
+def configure_command(o: BuildOptions) -> list[str]:
+    cmd = ["cmake", "-S", str(REPO_ROOT), "-B", str(o.build_dir), "-G", o.generator,
+           f"-DCMAKE_TOOLCHAIN_FILE={toolchain_file(o.toolchain)}", f"-DCMAKE_BUILD_TYPE={o.build_type}",
+           # Always given, so nothing lingers in the cache from an earlier build.
+           f"-DENABLE_BOARD_WATCHDOG={'ON' if o.watchdog else 'OFF'}",
+           f"-DTC_SIGNING={'ON' if o.signing else 'OFF'}",
+           f"-DTC_SIGNING_KEY_FILE={o.signing_key or ''}",
+           f"-DTC_SIGNING_PUBLIC_KEYS={';'.join(map(str, o.public_keys))}",
+           f"-DTC_TEST_CRASH_AFTER_MS={o.test_crash_after_ms}",
+           f"-DPython3_EXECUTABLE={sys.executable}"]
+    if o.app_version is not None:
+        cmd.append(f"-DLAUNCHCORE_APP_VERSION={o.app_version}")
+    if o.bootloader_version is not None:
+        cmd.append(f"-DTC_BOOTLOADER_VERSION={o.bootloader_version}")
+    return cmd
+
+
+def toolchain_env() -> dict:
+    """PATH with the Arm compiler; STM32CubeCLT's is used when there is none."""
+    env = dict(os.environ)
+    if shutil.which("arm-none-eabi-gcc", path=env.get("PATH")):
+        return env
+    for folder in sorted(glob.glob(CUBECLT_GCC_GLOB), key=lambda p: [int(n) for n in re.findall(r"\d+", p)], reverse=True):
+        if (Path(folder) / "arm-none-eabi-gcc").exists():
+            env["PATH"] = folder + os.pathsep + env.get("PATH", "")
+            return env
+    raise FriendlyError("arm-none-eabi-gcc not found. Install the Arm GNU toolchain or STM32CubeCLT.")
+
+
+def do_build(ui: UI, o: BuildOptions) -> Path:
+    env = toolchain_env()
+    run(ui, configure_command(o), env=env)
+    run(ui, ["cmake", "--build", o.build_dir, "--parallel"], env=env)
+    summarize(ui, o.build_dir)
+    return o.build_dir
+
+
+def summarize(ui: UI, build_dir: Path) -> None:
+    for name in ARTIFACTS:
+        path = require_artifact(build_dir, name)
+        note = ""
+        if name in SLOT_IMAGES.values():
+            try:
+                header = parse_image_header(path.read_bytes())
+            except FormatError as error:
+                raise FriendlyError(f"{name}: {error}")
+            note = f"  version {header.version}, {'signed' if header.signed else 'UNSIGNED'}"
+        ui.say("ok", f"{path.relative_to(REPO_ROOT)}  {path.stat().st_size / 1024:.1f} KiB{note}")
+
+
+def require_artifact(build_dir: Path, name: str) -> Path:
+    path = build_dir / name
+    if not path.is_file():
+        raise FriendlyError(f"{path} is missing. Run ./build.py build{' --release' if build_dir.name == 'Release' else ''} first.")
+    return path
+
+
+# ---------------------------------------------------------------------- flash
+
+def require_cli(args: argparse.Namespace) -> str:
+    cli = stlink.find_programmer_cli(args.stm32prog_cli)
+    if not cli:
+        raise FriendlyError("STM32_Programmer_CLI not found. Install STM32CubeProgrammer, or pass --stm32prog-cli.")
+    return cli
+
+
+def check_chip(cli: str, connect: str) -> None:
+    """Refuse to erase some other board that happens to be on the probe."""
+    found, output = stlink.probe_device_id(cli, connect)
+    if found is None:
+        raise FriendlyError("No chip answers over SWD. Check J5 (1 SWDIO, 2 SWCLK), a common GND (not on J5) and the "
+                            f"board's power.\n{output.strip()}")
+    if found != stlink.STM32U535_DEVICE_ID:
+        raise FriendlyError(f"The chip on the ST-Link has ID 0x{found:03X}, not 0x{stlink.STM32U535_DEVICE_ID:03X} "
+                            "(STM32U535). Wrong board? Nothing was written.")
+
+
+def flash_files(stage: str, erase_persist: bool, build_dir: Path, layout: Layout, tmp: Path) -> list[tuple[Path, int]]:
+    """What to write where. 'app' is the factory image without the bootloader:
+    slot A and both boot records, so the board starts slot A."""
+    files: list[tuple[Path, int]] = []
+    if stage == "bootloader":
+        files.append((require_artifact(build_dir, BOOTLOADER_BIN), layout.flash_base))
+    elif stage == "all":
+        files.append((require_artifact(build_dir, FACTORY), layout.flash_base))
+    else:
+        part = tmp / "slot-a-and-boot-records.bin"
+        part.write_bytes(require_artifact(build_dir, FACTORY).read_bytes()[layout.slot_a - layout.flash_base:])
+        files.append((part, layout.slot_a))
+    if erase_persist:
+        blank = tmp / "blank-settings.bin"
+        blank.write_bytes(b"\xff" * layout.persist_size)
+        files.append((blank, layout.persist))
+    return files
+
+
+def do_flash(ui: UI, args: argparse.Namespace) -> int:
+    options = options_from_args(args)
+    build_dir = options.build_dir if args.no_build else do_build(ui, options)
+    cli = require_cli(args)
+    with tempfile.TemporaryDirectory(prefix="tc-flash-") as tmp:
+        files = flash_files(args.stage, args.erase_persist, build_dir, load_layout(), Path(tmp))
+        cmd = stlink.write_command(cli, args.stm32prog_connect, files)
+        if args.dry_run:
+            ui.say("info", "dry run, nothing is written:")
+            print(" ".join(shlex.quote(str(c)) for c in cmd))
+            return 0
+        check_chip(cli, args.stm32prog_connect)
+        run(ui, cmd)
+    ui.say("ok", "Flashed. Settings were " + ("erased." if args.erase_persist else "kept."))
+    ui.say("info", "Look at it with ./build.py ui (or: ./build.py ui -- -t swd status)")
+    return 0
+
+
+# --------------------------------------------------------------- hardware test
+
+def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
+    names = hwtest.select([name for name in hwtest.NAMES if getattr(args, f"hwtest_{name}")], args.all)
+    if not names:
+        raise FriendlyError("Choose tests: --all, or any of " + " ".join(f"--{name}" for name in hwtest.NAMES))
+    build_dir = REPO_ROOT / "build" / hwtest.BUILD_DIR
+    toolchain = Path(args.toolchain).expanduser().resolve() if args.toolchain else None
+    env = toolchain_env()
+    run(ui, ["cmake", "-S", REPO_ROOT / "HwTest", "-B", build_dir, "-G", args.generator,
+             f"-DCMAKE_TOOLCHAIN_FILE={toolchain_file(toolchain)}", "-DCMAKE_BUILD_TYPE=Release",
+             f"-DTC_HWTEST={';'.join(names)}"], env=env)
+    run(ui, ["cmake", "--build", build_dir, "--parallel"], env=env)
+    image = require_artifact(build_dir, f"{hwtest.PROJECT}.bin")
+    for need in hwtest.needs(names):
+        ui.say("warn", f"needs {need}")
+    if not args.run and not args.dry_run:
+        ui.say("ok", f"Built {image.relative_to(REPO_ROOT)} with: {' '.join(names)}. Add --run to flash and run it.")
+        return 0
+    layout = load_layout()
+    cli = require_cli(args)
+    cmd = stlink.write_command(cli, args.stm32prog_connect, [(image, layout.flash_base)])
+    if args.dry_run:
+        print(" ".join(shlex.quote(str(c)) for c in cmd))
+        return 0
+    check_chip(cli, args.stm32prog_connect)
+    ui.say("info", "This replaces the bootloader and the start of slot A; ./build.py flash puts them back. Settings stay.")
+    run(ui, cmd)
+    with tempfile.TemporaryDirectory(prefix="tc-hwtest-") as tmp:
+        verdict = hwtest.monitor(lambda: read_memory(cli, layout.swd_link, hwtest.READ_SIZE, Path(tmp) / "log.bin"),
+                                 hwtest.timeout_for(names), args.follow)
+    if verdict is None:
+        ui.say("err", "No result. The firmware did not start, or SWD was lost: check the board's power.")
+        return 1
+    ui.say({"PASS": "ok", "FAIL": "err"}.get(verdict, "warn"), f"Hardware test: {verdict}")
+    ui.say("info", "Next: ./build.py flash")
+    return hwtest.EXIT_CODES[verdict]
+
+
+def read_memory(cli: str, address: int, size: int, path: Path) -> bytes:
+    path.unlink(missing_ok=True)
+    result = subprocess.run(stlink.read_command(cli, address, size, path), capture_output=True, text=True)
+    if result.returncode or not path.is_file():
+        time.sleep(0.3)  # the chip is restarting, or the probe is busy
+        return b""
+    return path.read_bytes()
+
+
+# ---------------------------------------------------------------- host client
+
+def cargo_command(*args: str) -> list[str]:
+    if not shutil.which("cargo"):
+        raise FriendlyError("cargo not found. Install Rust from https://rustup.rs to build the host UI.")
+    return ["cargo", *args, "--manifest-path", str(UI_DIR / "Cargo.toml")]
+
+
+def do_ui(ui: UI, args: argparse.Namespace) -> int:
+    extra = args.args[1:] if args.args[:1] == ["--"] else args.args
+    cmd = cargo_command("run", "--release", "--quiet") + ["--", *extra]
+    return subprocess.run(cmd).returncode
+
+
+def do_ota(ui: UI, args: argparse.Namespace) -> int:
+    options = options_from_args(args)
+    package = Path(args.package).resolve() if args.package else None
+    if package is None:
+        build_dir = options.build_dir if args.no_build else do_build(ui, options)
+        package = require_artifact(build_dir, PACKAGE)
+    target = "swd" if args.swd else f"usb:{args.port}" if args.port else "auto"
+    run(ui, cargo_command("run", "--release", "--quiet") + ["--", "-t", target, "ota", str(package)])
+    return 0
+
+
+# ----------------------------------------------------------------------- rest
+
+def do_package(ui: UI, args: argparse.Namespace) -> int:
+    build_dir = REPO_ROOT / "build" / ("Release" if args.release else "Debug")
+    if not (build_dir / "CMakeCache.txt").is_file():
+        raise FriendlyError(f"{build_dir} is not configured. Run ./build.py build first.")
+    run(ui, ["cmake", "--build", build_dir, "--target", "tc-package"], env=toolchain_env())
+    summarize(ui, build_dir)
+    return 0
+
+
+def do_test(ui: UI, args: argparse.Namespace) -> int:
+    run(ui, [sys.executable, "-m", "unittest", "discover", "-s", REPO_ROOT / "tests"])
+    if args.no_ui:
+        return 0
+    env = dict(os.environ)
+    package = REPO_ROOT / "build" / "Debug" / PACKAGE
+    if package.is_file():
+        env["TC_TEST_PACKAGE"] = str(package)
+    run(ui, cargo_command("test"), env=env)
+    return 0
+
+
+def do_clean(ui: UI, args: argparse.Namespace) -> int:
+    target = REPO_ROOT / "build"
+    if target.is_symlink():
+        raise FriendlyError(f"{target} is a symbolic link; remove it yourself")
+    if target.is_dir():
+        shutil.rmtree(target)
+    ui.say("ok", f"{target} removed")
+    return 0
+
+
+# ------------------------------------------------------------------ arguments
+
+def make_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--trace", action="store_true", help="show Python tracebacks")
+    parser.add_argument("--emoji", choices=("auto", "on", "off"), default="auto")
+    parser.add_argument("--toolchain", help="CMake toolchain file (default cmake/gcc-arm-none-eabi.cmake)")
+    parser.add_argument("--generator", default="Ninja", help="CMake generator")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def mode(sp) -> None:
+        group = sp.add_mutually_exclusive_group()
+        group.add_argument("--debug", action="store_true", help="Debug build (default)")
+        group.add_argument("--release", action="store_true", help="Release build: optimised, signed")
+
+    def build_flags(sp) -> None:
+        mode(sp)
+        sp.add_argument("--app-version", metavar="M.m.p")
+        sp.add_argument("--bootloader-version", type=lambda text: int(text, 0), metavar="N")
+        signing = sp.add_mutually_exclusive_group()
+        signing.add_argument("--sign", dest="sign", action="store_true", default=None,
+                             help="signing bootloader, signed images (default for --release)")
+        signing.add_argument("--no-sign", dest="sign", action="store_false",
+                             help="bootloader that runs unsigned images: bench only (default for --debug)")
+        sp.add_argument("--signing-key", metavar="FILE", help=".lckey that signs (default: the SEDS team key)")
+        sp.add_argument("--public-key", metavar="FILE", action="append", help=".pub the bootloader trusts; repeatable")
+        sp.add_argument("--no-watchdog", action="store_true", help="leave the 4 s watchdog off (debugging)")
+        sp.add_argument("--test-crash-after-ms", type=int, default=0, metavar="MS",
+                        help="rollback test: an image that crashes after MS (1000..4999)")
+
+    def probe_flags(sp) -> None:
+        sp.add_argument("--dry-run", action="store_true", help="print the ST-Link commands, write nothing")
+        sp.add_argument("--stm32prog-cli", metavar="PATH")
+        sp.add_argument("--stm32prog-connect", default=stlink.DEFAULT_CONNECT, metavar="ARGS",
+                        help=f"default: {stlink.DEFAULT_CONNECT!r}; add sn=<serial> with several probes")
+
+    sp = commands.add_parser("build", help="bootloader, both slots, factory image and update package")
+    build_flags(sp)
+    sp.set_defaults(func=lambda ui, args: do_build(ui, options_from_args(args)) and 0)
+
+    sp = commands.add_parser("flash", help="build, then write over SWD (ST-Link on J5)")
+    build_flags(sp)
+    probe_flags(sp)
+    sp.add_argument("--stage", choices=("all", "bootloader", "app"), default="all")
+    sp.add_argument("--no-build", action="store_true", help="flash what is already built")
+    persist = sp.add_mutually_exclusive_group()
+    persist.add_argument("--erase-persist", action="store_true", help="also erase the settings and calibration")
+    persist.add_argument("--keep-persist", action="store_true", help="keep them (default)")
+    sp.set_defaults(func=do_flash)
+
+    sp = commands.add_parser("hwtest", help="test the board itself, before the main firmware",
+                             description="Builds test firmware with the chosen tests. With --run it is flashed over SWD "
+                                         "and its report printed; no USB or serial port is needed. "
+                                         "Exit code: 0 pass, 1 fail or no answer, 3 incomplete.")
+    sp.add_argument("--all", action="store_true", help="every test that needs no extra connection")
+    for test in hwtest.TESTS:
+        sp.add_argument(f"--{test.name}", dest=f"hwtest_{test.name}", action="store_true",
+                        help=test.help + (f" Needs {test.needs}." if test.needs else ""))
+    sp.add_argument("--run", action="store_true", help="flash it and show the report")
+    sp.add_argument("--follow", action="store_true", help="keep printing after the result (Ctrl-C ends)")
+    probe_flags(sp)
+    sp.set_defaults(func=do_hwtest)
+
+    sp = commands.add_parser("ui", help="desktop UI; arguments after -- go to tc-ui")
+    sp.add_argument("args", nargs=argparse.REMAINDER)
+    sp.set_defaults(func=do_ui)
+
+    sp = commands.add_parser("ota", help="update through the running firmware, over USB or SWD")
+    build_flags(sp)
+    way = sp.add_mutually_exclusive_group()
+    way.add_argument("--port", help="USB port (default: found automatically, else the ST-Link)")
+    way.add_argument("--swd", action="store_true", help="through the ST-Link")
+    sp.add_argument("--no-build", action="store_true")
+    sp.add_argument("--package", metavar="FILE", help="send this .tcfw instead of building")
+    sp.set_defaults(func=do_ota)
+
+    sp = commands.add_parser("package", help="make the factory image and the .tcfw again")
+    mode(sp)
+    sp.set_defaults(func=do_package)
+
+    sp = commands.add_parser("test", help="all tests that need no board")
+    sp.add_argument("--no-ui", action="store_true", help="skip the Rust client")
+    sp.set_defaults(func=do_test)
+
+    sp = commands.add_parser("clean", help="remove build/")
+    sp.set_defaults(func=do_clean)
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = make_parser().parse_args(argv)
+    ui = UI(args.emoji)
+    try:
+        return args.func(ui, args) or 0
+    except FriendlyError as error:
+        if args.trace:
+            raise
+        ui.say("err", str(error))
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
