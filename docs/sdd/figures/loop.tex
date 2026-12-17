@@ -1,0 +1,11 @@
+\begin{tikzpicture}
+\node[src,minimum width=4.3cm] (a) at (-5.55,0) {Read tick\\Feed watchdog};
+\node[box,minimum width=4.3cm] (b) at (0,0) {Poll USB and SWD\\Decode host frames};
+\node[box,minimum width=4.3cm] (c) at (5.55,0) {Poll OTA and trial\\Check reset request};
+\node[testnode] (d) at (5.55,-2) {OTA\\busy?};
+\node[box,minimum width=4.3cm] (e) at (0,-2) {Advance ADC state\\Report if due};
+\node[sinkbox,minimum width=4.3cm] (f) at (-5.55,-2) {Check 1 s status\\Read internal ADC};
+\draw[lead] (a)--(b);\draw[lead] (b)--(c);\draw[lead] (c)--(d);
+\draw[lead] (d)--node[tag]{no}(e);\draw[lead] (e)--(f);\draw[lead] (f)--(a);
+\draw[lead] (d.south)--++(0,-.48) node[tag,below left]{yes, next pass} -| ([xshift=-.47cm]f.west) |- (a.west);
+\end{tikzpicture}

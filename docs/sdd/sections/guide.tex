@@ -1,0 +1,26 @@
+\phantomsection\label{guide}\pdfbookmark[0]{Rates and contents}{reading}
+\eyebrow{Prototype / Firmware reference}
+{\sffamily\bfseries\LARGE Thermocouple Prototype at a glance\par}
+The STM32U535 reads a 24-bit ADS122S14 over SPI1. One measurement cycle combines several conversions before producing a temperature. The default configuration selects a type K thermocouple, ADC die compensation and no smoothing.
+\topic{Timing at a glance}
+\begin{tbl}{L{41mm}L{38mm}Y}
+\thd{Signal or service}&\thd{Nominal timing}&\thd{How to interpret it}\\\midrule
+Thermocouple input & 20 SPS setting & Gain 20, chopping enabled and a 5 ms settling interval before START.\\
+RTD or NTC & Two 20 SPS steps & Read with excitation on and off. Settle 4, 20 or 100 ms per step according to range.\\
+Diagnostics & 62.5 SPS setting & Fast mode at 32 kHz and OSR 512. Die and supply measurements share the converter.\\
+Readiness poll & 2 ms when busy & A 300 ms deadline applies to each conversion. An ADC failure schedules retry after 500 ms.\\
+Sample report & Each cycle by default & Optional 50 to 10,000 ms gate checked only on a completed result.\\
+Board status & 1 s gate & Internal 14-bit ADC1 averages eight readings each of VREFINT and MCU temperature.\\
+\end{tbl}
+\note{Reading the rates}{The 20 samples/s setting describes one ADC mode. A thermocouple cycle also measures die temperature and supply voltage. Use successive sample timestamps to measure the rate of completed results.}
+\topic{Contents}
+\begin{tbl}{L{38mm}Yr}
+\thd{Section}&\thd{Question}&\thd{Page}\\\midrule
+\nav{loop}{Runtime}{How do link service and the ADC share one loop?}
+\nav{cycle}{Conversion cycle}{How many ADC steps produce a temperature?}
+\nav{memory}{Boot and memory}{Which slot runs and what survives a reset?}
+\nav{net}{USB and SWD}{Which fields identify the source and reading?}
+\nav{checks}{Verification}{What do fault bits and host tests establish?}
+\end{tbl}
+The main loop services links and advances one measurement state at a time. Times describe scheduled work and conversion waits. Actual intervals include other loop work.
+\evidence{\id{thermocouple-prototype} at \id{3025912ed3ac} on \id{main}. Values are derived from this firmware revision. Hardware timing remains unmeasured.}

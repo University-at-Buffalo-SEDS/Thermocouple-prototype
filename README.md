@@ -1,5 +1,7 @@
 # Thermocouple Prototype
 
+**Firmware design** · [SDD (PDF)](docs/thermocouple-prototype-SDD.pdf) · [Editable source](docs/sdd/README.md) · [Overleaf ZIP](docs/thermocouple-prototype-SDD-Overleaf.zip)
+
 Firmware, bootloader, hardware tests and host software for the SEDS
 thermocouple board: an STM32U535 with an ADS122S14 24-bit ADC. It reads
 thermocouples (B E J K N R S T), platinum RTDs and NTC thermistors, and reports

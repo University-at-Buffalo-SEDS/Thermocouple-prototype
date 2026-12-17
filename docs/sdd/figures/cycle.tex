@@ -1,0 +1,10 @@
+\begin{tikzpicture}[every node/.append style={font=\sffamily\small},block/.style={minimum width=4.5cm,minimum height=1.35cm}]
+\node[src,block] (a) at (-5.55,0) {Select input\\gain and rate};
+\node[box,block] (b) at (0,0) {Settle until due\\Send START};
+\node[buff,block] (c) at (5.55,0) {Poll status every 2 ms\\Validate CRC and data};
+\node[box,block] (d) at (5.55,-2.05) {Advance step\\Repeat until complete};
+\node[sinkbox,block] (e) at (0,-2.05) {Compensate or\\compute resistance};
+\node[sinkbox,block] (f) at (-5.55,-2.05) {Stamp result\\Test report gate};
+\draw[lead] (a)--(b);\draw[lead] (b)--(c);\draw[lead] (c)--(d);
+\draw[lead] (d)--(e);\draw[lead] (e)--(f);
+\end{tikzpicture}

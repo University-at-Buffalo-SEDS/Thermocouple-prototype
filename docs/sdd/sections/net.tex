@@ -1,0 +1,16 @@
+\sheet{net}{Thermocouple Prototype / Host protocol}{USB and SWD carry the same records}
+This revision uses its own binary protocol on USB CDC and an RTT-style RAM link over SWD. It has no SEDSnet router, discovery traffic or CAN publication schedule. The board notes identify crossed CAN signal nets, and the CubeMX configuration keeps those pins as inputs.
+\topic{Reading a frame}
+Data starts with \id{A5 5A}, followed by a little-endian 16-bit length, type, sequence, body and CRC32. Length counts the bytes after the length field, up to 640. The CRC covers type, sequence and body. A reply echoes the request sequence. Text on USB uses \id{A7 7A}. The sample sequence in the body counts measurements independently.
+\begin{tbl}{L{41mm}Y}
+\thd{Message and size}&\thd{Interpretation}\\\midrule
+\id{SAMPLE}, 48 bytes & 32-bit sequence, uptime in ms and fault flags. Four bytes select sensor, thermocouple type, junction source and resistance range. Seven floats give temperature, microvolts, ohms, junction temperature, die temperature, AVDD and DVDD. A signed raw code follows.\\
+\id{STATUS}, 68 bytes & Uptime, image and boot versions, reset and clock state, boot attempts, ADC identity and errors, MCU temperature and supply, ADC frame and reading counts and unique ID.\\
+\id{CONFIG}, 64 bytes & Sensor model, junction choice, averaging, reporting, conversion constants and calibration. The final CRC covers the first 60 bytes.\\
+\id{ACK}, 2 bytes & Request type and result. Status 4 means the configuration is active but was not stored.\\
+\id{OTA} & Reports running slot, target, expected offset, chunk limit and address. A target byte of \id{FF} means no slot is available.\\
+\end{tbl}
+\topic{How SWD attachment works}
+The probe finds the control block at \id{0x20000400}. Channel 0 keeps the latest 4 KiB of text. Channel 1 has a 4 KiB board-to-host data buffer and a 1 KiB return buffer. The host updates the heartbeat word at offset 120 at least once per second. After 2 s without a change, the board considers the host detached.
+\note{Plotting a capture}{Use sample uptime and the source sequence. A report gate can intentionally skip sequence numbers. Inspect the ADC starts, completed readings and CRC errors in successive status packets to distinguish this from a conversion fault.}
+\evidence{\id{Common/Inc/protocol.h}, \id{Common/Src/protocol.c}, \id{link_framing.c}, \id{swd_link.c}, \id{usb_cdc.c}, \id{App/Src/app.c}, \id{docs/protocol.md} and \id{tests/golden/}.}

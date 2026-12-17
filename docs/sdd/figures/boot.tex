@@ -1,0 +1,10 @@
+\begin{tikzpicture}[every node/.append style={font=\sffamily\small},block/.style={minimum width=4.5cm,minimum height=1.35cm}]
+\node[src,block] (a) at (-5.55,0) {Reset into internal\\LaunchCore loader};
+\node[box,block] (b) at (0,0) {Read boot records\\Select slot};
+\node[buff,block] (c) at (5.55,0) {Validate image\\Use slot vectors};
+\node[box,block] (d) at (5.55,-2.05) {Start trial\\Protect fallback};
+\node[sinkbox,block] (e) at (0,-2.05) {Host confirmation\\or uptime policy};
+\node[sinkbox,block] (f) at (-5.55,-2.05) {Commit metadata\\or retry on failure};
+\draw[lead] (a)--(b);\draw[lead] (b)--(c);\draw[lead] (c)--(d);
+\draw[lead] (d)--(e);\draw[lead] (e)--(f);
+\end{tikzpicture}

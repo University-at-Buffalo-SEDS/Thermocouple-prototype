@@ -1,0 +1,50 @@
+\sheet{loop}{Thermocouple Prototype / Runtime}{One cooperative main loop}
+The application runs \id{fw_run} without a ThreadX task scheduler. A single foreground loop checks time, handles host traffic and advances the measurement state machine. Peripherals share this execution time with flash operations and internal ADC reads.
+\fig{loop}{The OTA branch keeps host service, trial checks and the watchdog active. Periodic samples and unsolicited status wait until the update is no longer busy.}
+\topic{Which routine owns each delay?}
+\begin{tbl}{L{41mm}Y}
+\thd{Owner}&\thd{Work on a pass through the loop}\\\midrule
+Initialization & Initialize the SWD link, read LaunchCore boot info, load settings and start USB CDC. Allow 10 ms for the external ADC before its first initialization.\\
+\id{poll_links} & Poll both transports. Read up to 256 bytes per link into independent frame decoders. Dispatch complete requests to the originating link.\\
+\id{measure_poll} & When due, configure the ADC, allow settling, start a conversion or poll for completion. A waiting conversion returns control to the loop.\\
+\id{publish} & Advance the measurement sequence and stamp the result in milliseconds. A fault can produce an invalid result with a new sequence.\\
+\id{fw_run} & Check the sample reporting gate on each completed result. At the one-second status gate, read MCU supply and temperature and broadcast status.\\
+\end{tbl}
+\topic{Counting the MCU conversions}
+The internal ADC path calibrates ADC1 and uses 14-bit counts. A successful status pass polls eight single conversions for the reference and eight for the temperature sensor, averaging each group. This gives 16 conversions per nominal second in a burst. Failed readings leave the MCU values unavailable. The external sensor follows a separate SPI sequence.
+\note{Report interval}{If a completed result arrives before the report interval expires, the next eligible result supplies the next packet. A 50 ms gate cannot create more readings than the converter produces.}
+\evidence{\id{App/Src/app.c}, \id{App/Src/boot_confirm.c}, \id{Common/Src/board.c}, \id{measure.c}, \id{tc_config.c} and \id{Common/Inc/ads122s14.h}.}
+\sheet{cycle}{Thermocouple Prototype / Sensor path}{Counting ADC conversions}
+The driver configures one step at a time. Once framed SPI is active it checks the two status bytes, three data bytes and CRC-8. Every required step must complete before the firmware can finish a normal cycle.
+\fig{cycle}{A conversion and a report have different clocks. A not-ready response schedules another poll without starting a new conversion.}
+\begin{tbl}{L{41mm}Y}
+\thd{Step}&\thd{Selection and conversion sequence}\\\midrule
+Loop check & For a thermocouple, measure AIN3 against AIN2 with the 10 \(\mu\)A test current on and off. Each step settles for 10 ms. Run initially and normally once per eight cycles. Open or saturated input can trigger extra checks.\\
+Thermocouple & Measure AIN5 against AIN7 or backup AIN4 against AIN6. Subtract the estimated bias drop across loop resistance. Apply the microvolt offset and cold-junction compensation for the selected thermocouple type.\\
+RTD or NTC & Measure AIN3 against AIN2 with and without excitation. Convert the difference using the trimmed current and bias correction. Use the RTD response or NTC model. A range change can require a new cycle.\\
+Die and junction & Read ADC die temperature every cycle. Optional board RTD compensation adds a 20 SPS step with 4 ms settling. Invalid RTD data falls back to the die and raises the junction fault.\\
+Supplies & Read both AVDD and DVDD in the first cycle. Later cycles alternate the two, retaining the other value.\\
+\end{tbl}
+\topic{A timing calculation for a trace}
+The usual thermocouple cycle has three conversions. The first has six with both supplies and the extra loop pair. In normal resistance mode two sensor readings, the die and one supply make four. A 20 SPS period is 50 ms and a fast period is 16 ms. The simple sum for three ordinary thermocouple steps is \(5+50+16+16=87\) ms. This arithmetic excludes chopping, filter startup, polling and SPI overhead. It cannot predict a guaranteed rate.
+\note{Filtering}{The averaging setting accepts 1 to 64. The first readings use a running mean. Once the selected count is reached the update weight stays at its reciprocal. A no-value fault resets the filter.}
+\evidence{\id{Common/Src/measure.c} (\id{setup_for}, \id{next_step}, \id{finish_cycle}), \id{ads122s14.c}, \id{sensor_math.c}, \id{tc_config.c} and \id{tc_tables.c}.}
+\sheet{memory}{Thermocouple Prototype / LaunchCore}{Slot layout and retained SRAM}
+The STM32U535CEU6 uses 512 KiB of internal flash and 256 KiB of SRAM. The application runs from its linked internal slot. The ADS122S14 is an external converter. This project defines no external flash or RAM region.
+\fig{boot}{Each slot starts with a 1 KiB image header. While a trial is unconfirmed, the other slot is reserved as the fallback and OTA reports no available target.}
+\begin{tbl}{L{36mm}L{25mm}Y}
+\thd{Base address}&\thd{Size}&\thd{Purpose}\\\midrule
+\id{0x08000000} & 32 KiB & Bootloader, bank 1 pages 0 through 3.\\
+\id{0x08008000} & 224 KiB & Application A. Vector table at \id{0x08008400}.\\
+\id{0x08040000} & 224 KiB & Application B. Vector table at \id{0x08040400}.\\
+\id{0x08078000} & 16 KiB & Two boot metadata pages, second at \id{0x0807A000}.\\
+\id{0x0807C000} & 16 KiB & LaunchCore settings. Firmware loads defaults, checks the store and decodes a valid saved configuration.\\
+\id{0x20000000} & 12 KiB & Reserved SRAM below ordinary program data. Boot info at base, crash area at +0x100, hardware test report at +0x200, SWD control block at +0x400.\\
+\id{0x20003000} & 244 KiB & Remaining SRAM for normal application use.\\
+\end{tbl}
+\topic{How an update becomes permanent}
+The host requests the inactive target and sends its slot-specific image. The application checks the target base, expected offset and chunk length. Each chunk can carry up to 512 bytes. Non-final chunks must respect the 16-byte write alignment. Flash pages are 8 KiB. Debug uses an unsigned loader. Release builds use signed images.
+
+A host can request confirmation. Otherwise a connected host that sent a valid frame qualifies after 5 s, or the healthy loop can confirm after 10 s without a host. A failed metadata write retries after 1 s. Three unconfirmed boots can roll back. ADC faults alone do not block confirmation.
+\note{Reset history}{The linker leaves the reserved bytes outside ordinary startup clearing so a probe can find them after a reset. Treat those bytes as volatile across a power loss. Durable configuration belongs to the flash store.}
+\evidence{\id{Bootloader/board_config.h}, \id{App/Src/settings.c}, \id{ota.c}, \id{boot_confirm.c}, \id{App/Inc/boot_confirm.h} and \id{Common/Inc/swd_link.h}.}

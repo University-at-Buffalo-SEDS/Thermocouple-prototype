@@ -1,0 +1,23 @@
+\sheet{checks}{Thermocouple Prototype / Verification}{Interpreting a faulted reading}
+Check the fault mask before using the temperature. A sample can be correctly framed, advance the sequence and still contain no valid temperature. The firmware uses NaN for unavailable floating-point values.
+\begin{tbl}{L{34mm}L{33mm}Y}
+\thd{Mask value}&\thd{Interpretation}&\thd{What to inspect}\\\midrule
+1 & ADC error & Check the last ADC error, SPI frame and CRC counters. A failed step schedules reinitialization after 500 ms.\\
+2, 4, 8 & Open, short, range & Any of these invalidates temperature. Compare loop resistance or excitation range and raw saturation. The filter starts again after invalid data.\\
+16 & Junction RTD & The optional RTD failed validation. Inspect the reported junction source for fallback to the ADC die.\\
+32 & ADC supply & Review AVDD and DVDD separately. After startup only one rail updates on each cycle.\\
+64 & ADC reset & The status byte indicated a reset. Firmware returns to initialization and marks the next result.\\
+\end{tbl}
+\topic{Sources of measurement error}
+The board notes describe an incomplete return path for the on-board cold-junction RTD. The default uses the ADC die as a temperature proxy. Any difference between die and terminal temperature can bias the compensated result. A fixed reference and an optional board RTD are separate configuration choices.
+
+An external two-wire RTD or NTC includes cable resistance. The measurement sequence subtracts the excitation-off voltage and uses the configured current trim. For each of the four automatic ranges the pair of steps uses the same settling interval.
+\begin{tbl}{L{32mm}L{32mm}L{35mm}Y}
+\thd{Range}&\thd{Excitation}&\thd{Gain}&\thd{Settle per step}\\\midrule
+0 & 100 \(\mu\)A & 10 & 4 ms\\
+1 & 100 \(\mu\)A & 2 & 4 ms\\
+2 & 10 \(\mu\)A & 1 & 20 ms\\
+3 & 1 \(\mu\)A & 0.5 & 100 ms\\
+\end{tbl}
+\note{Verification scope}{All 46 selected Python host tests passed, including simulated measurements, protocol fixtures, SWD link and unit checks. Analog accuracy, thermal gradients, physical bus timing and operation on a real board remain unverified. The separate hardware test image replaces part of the installed firmware. It was not loaded.}
+\evidence{\id{Common/Src/measure.c}, \id{ads122s14.c}, \id{sensor_math.c}, \id{docs/hardware-notes.md}, \id{docs/hardware-tests.md}, \id{tests/test_measure.py} and \id{tests/test_protocol.py}.}
