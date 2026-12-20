@@ -1,6 +1,6 @@
 //! Command line. Without a command the window opens.
 use crate::client::{Client, Event, check_update};
-use crate::image::Update;
+use crate::image::{Update, UpdateKind};
 use crate::link::{Target, open};
 use crate::proto::*;
 use crate::record::Recorder;
@@ -32,6 +32,9 @@ enum Cmd {
         /// Window size for the pictures
         #[arg(long, hide = true, num_args = 2, default_values_t = [1180.0, 780.0])]
         size: Vec<f32>,
+        /// Update file to have ready on the Update page
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// List USB ports and debug probes
     Ports,
@@ -55,8 +58,21 @@ enum Cmd {
     ZeroTc,
     /// With a known resistor connected: trim the excitation current
     TrimCurrent { ohms: f32 },
-    /// Install a .tcfw package and wait until the board confirms it
-    Ota { file: PathBuf },
+    /// Install a .seds package and wait until the board confirms it. The board gets what
+    /// it needs: the firmware, and the bootloader when the package has a newer one
+    Ota {
+        file: PathBuf,
+        /// Only the firmware
+        #[arg(long)]
+        application: bool,
+        /// Only the bootloader. It goes into the copy that does not run and starts once
+        /// on trial; the board keeps it when the firmware confirms itself
+        #[arg(long, conflicts_with = "application")]
+        bootloader: bool,
+        /// Both, with one restart: what happens anyway when both are needed
+        #[arg(long, conflicts_with_all = ["application", "bootloader"])]
+        combined: bool,
+    },
     /// Print the board's log text
     Log {
         /// Keep printing
@@ -139,8 +155,8 @@ fn run(args: Args) -> Result<u8> {
         eprintln!("{}", link.name());
         Ok(Client::new(link))
     };
-    match args.command.unwrap_or(Cmd::Gui { screenshots: None, size: vec![1180.0, 780.0] }) {
-        Cmd::Gui { screenshots, size } => crate::gui::run(target, [size[0], size[1]], screenshots)?,
+    match args.command.unwrap_or(Cmd::Gui { screenshots: None, size: vec![1180.0, 780.0], file: None }) {
+        Cmd::Gui { screenshots, size, file } => crate::gui::run(target, [size[0], size[1]], screenshots, file)?,
         Cmd::Ports => {
             for p in crate::usb::list() {
                 say(format!("usb:{:<28} {}{}", p.name, p.description, if p.is_board { "  <- board" } else { "" }))?;
@@ -153,9 +169,12 @@ fn run(args: Args) -> Result<u8> {
             let mut c = connect(&target)?;
             let s = c.status()?;
             say(format!("application   {} in slot {}", version_text(s.app_version), s.slot_name()))?;
-            say(format!("bootloader    v{}, boot attempt {}", s.bootloader_version, s.boot_attempts))?;
+            say(format!("bootloader    v{}, {}, boot attempt {}", s.bootloader_version, s.bootloader_copy_text(), s.boot_attempts))?;
             say(format!("uptime        {:.1} s, last reset: {}", s.uptime_ms as f64 / 1000.0, reset_text(s.reset_flags)))?;
             say(format!("MCU           {:.1} degC, {:.3} V, {} MHz", s.mcu_temp_c, s.vdd, s.sysclk_hz / 1_000_000))?;
+            if let Some(w) = s.thermal_warning() {
+                say(format!("warning       {w}"))?;
+            }
             say(format!("ADC           {}, {} frames, {} CRC errors, {} starts", s.adc_error_text(), s.adc_frames, s.adc_crc_errors, s.adc_inits))?;
             say(format!("state         {}", s.flag_names()))?;
             say(format!("reading       {}", c.sample()?.line().trim_start()))?;
@@ -216,14 +235,26 @@ fn run(args: Args) -> Result<u8> {
             c.command(Command::TrimCurrent(ohms))?;
             say(format!("current trim is now {}", c.config()?.f[10]))?;
         }
-        Cmd::Ota { file } => {
+        Cmd::Ota { file, application, bootloader, combined } => {
             let update = Update::load(&file)?;
             let target = target.unwrap_or(Target::Auto);
             let mut c = connect(&Some(target.clone()))?;
             eprintln!("{}", update.describe());
+            ensure!(!combined || update.offers(UpdateKind::Combined), "the file does not contain both");
+            let installed = c.status()?.bootloader_version;
+            let kind = match (application, bootloader) {
+                (true, _) => UpdateKind::Application,
+                (_, true) => UpdateKind::Bootloader,
+                _ => update.kind_for(installed),
+            };
+            if kind != UpdateKind::Application {
+                eprintln!("The new bootloader starts once on trial; the board goes back to the old one unless the firmware confirms itself.");
+            } else if !application && let Some(why) = update.bootloader_skipped(installed) {
+                eprintln!("firmware only: {why}");
+            }
             let mut shown = 101;
-            let want = c.send_update(&update, &mut |done, total| {
-                let percent = done * 100 / total;
+            let want = c.send_update(&update, kind, &mut |p| {
+                let percent = p.done * 100 / p.total;
                 if percent != shown {
                     shown = percent;
                     eprint!("\r{percent:3} %");
@@ -231,8 +262,13 @@ fn run(args: Args) -> Result<u8> {
                 true
             })?;
             eprintln!("\nrestarting");
-            drop(c);
-            wait_for_update(&target, want)?;
+            if target == Target::Sim {
+                // A new connection would be a new simulated board.
+                check_update(want, &c.status()?).context("the simulated board did not restart")??;
+            } else {
+                drop(c);
+                wait_for_update(&target, want)?;
+            }
             say("installed and confirmed")?;
         }
         Cmd::Log { follow } => {

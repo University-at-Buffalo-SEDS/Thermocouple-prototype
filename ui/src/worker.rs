@@ -1,6 +1,6 @@
 //! The GUI's background thread: owns the connection, reconnects, records and updates.
-use crate::client::{Client, Event, Expected, check_update};
-use crate::image::Update;
+use crate::client::{Client, Event, Expected, Progress, check_update};
+use crate::image::{Update, UpdateKind};
 use crate::link::{Target, open};
 use crate::proto::{Command as BoardCommand, Config};
 use crate::record::Recorder;
@@ -17,7 +17,7 @@ pub enum Request {
     SetConfig(Config),
     Command(BoardCommand),
     Record(Option<PathBuf>),
-    Update(Box<Update>),
+    Update(Box<Update>, UpdateKind),
     /// Read chip, flash and crash data straight from memory, over SWD.
     ChipReport(Option<String>),
     Key(u8),
@@ -32,7 +32,10 @@ pub enum Notice {
     Error(String),
     Sources(Vec<(Target, String)>),
     Recording(Option<(PathBuf, u64)>),
-    UpdateProgress(Option<f32>),
+    UpdateProgress(Progress),
+    /// Everything is sent; the board restarts.
+    UpdateSent,
+    UpdateEnd(Result<(), String>),
     Report(String),
 }
 
@@ -156,7 +159,7 @@ impl State {
             && Instant::now() > deadline
         {
             self.expected = None;
-            self.say(Notice::Error("update: the board did not report back; read its memory over SWD".into()));
+            self.say(Notice::UpdateEnd(Err("the board did not report back; read its memory over SWD (System page)".into())));
         }
     }
 
@@ -177,7 +180,7 @@ impl State {
             && let Some(done) = check_update(want, s)
         {
             self.expected = None;
-            self.result("update installed and confirmed", done);
+            self.say(Notice::UpdateEnd(done.map_err(|e| format!("{e:#}"))));
             self.refresh();
         }
         self.say(Notice::Board(e));
@@ -210,7 +213,9 @@ impl State {
             Request::Disconnect => {
                 self.client = None;
                 self.target = None;
-                self.expected = None;
+                if self.expected.take().is_some() {
+                    self.say(Notice::UpdateEnd(Err("disconnected before the board reported back".into())));
+                }
                 self.say(Notice::Disconnected(None));
                 return;
             }
@@ -242,7 +247,8 @@ impl State {
             _ => {}
         }
         let Some(c) = &mut self.client else {
-            return self.say(Notice::Error("not connected".into()));
+            let text = "not connected".to_string();
+            return self.say(if matches!(r, Request::Update(..)) { Notice::UpdateEnd(Err(text)) } else { Notice::Error(text) });
         };
         match r {
             Request::Refresh => self.refresh(),
@@ -266,26 +272,24 @@ impl State {
                 };
                 self.result("key", r);
             }
-            Request::Update(update) => {
+            Request::Update(update, kind) => {
                 self.cancel.store(false, Ordering::Relaxed);
                 let (out, wake, cancel) = (&self.out, &self.wake, &self.cancel);
-                let mut shown = -1.0;
-                let sent = c.send_update(&update, &mut |done, total| {
-                    let f = done as f32 / total as f32;
-                    if f - shown > 0.005 || done == total {
-                        shown = f;
-                        out.send(Notice::UpdateProgress(Some(f))).ok();
+                let mut shown = None;
+                let sent = c.send_update(&update, kind, &mut |p| {
+                    if shown.is_none_or(|s| p.done - s > p.total / 200) || p.done == p.total {
+                        shown = Some(p.done);
+                        out.send(Notice::UpdateProgress(p)).ok();
                         wake();
                     }
                     !cancel.load(Ordering::Relaxed)
                 });
-                self.say(Notice::UpdateProgress(None));
                 match sent {
                     Ok(want) => {
                         self.expected = Some((want, Instant::now() + Duration::from_secs(45)));
-                        self.say(Notice::Info("update sent; the board restarts and tries it".into()));
+                        self.say(Notice::UpdateSent);
                     }
-                    Err(e) => self.say(Notice::Error(format!("update: {e:#}"))),
+                    Err(e) => self.say(Notice::UpdateEnd(Err(format!("{e:#}")))),
                 }
             }
             _ => {}

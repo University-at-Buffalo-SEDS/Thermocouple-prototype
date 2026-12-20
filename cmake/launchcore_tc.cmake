@@ -45,11 +45,14 @@ target_sources(tc_app PRIVATE
     "${LC}/bootloader/src/metadata.c"
     "${LC}/bootloader/src/persist.c"
     "${LC}/bootloader/src/image_validate.c"
+    "${LC}/bootloader/src/bundle.c"
+    "${LC}/bootloader/src/bootloader_copies.c"
     "${LC}/bootloader/src/storage.c"
     "${LC}/update_lib/src/update_begin.c"
     "${LC}/update_lib/src/update_write.c"
     "${LC}/update_lib/src/update_finish.c"
     "${LC}/update_lib/src/update_abort.c"
+    "${LC}/update_lib/src/bundle_update.c"
     "${LC}/update_lib/src/confirm_boot.c"
     "${LC}/update_lib/src/update_status.c"
     "${LC}/update_lib/src/boot_info_read.c"
@@ -74,13 +77,15 @@ target_link_options(${TC_APP_SLOT_B} PRIVATE -T "${_app_linker_B}" "-Wl,-Map=${T
 
 # ---------------------------------------------------------------- bootloader
 set(_boot ${CMAKE_PROJECT_NAME}Bootloader)
-set(_core app_install boot_info boot_select bootloader_update bundle delta image_validate metadata persist
-    recovery recovery_install signing_auth signing_policy storage main boot_jump)
+set(_core app_install boot_info boot_select bootloader_copies bootloader_update bundle delta image_validate metadata persist
+    recovery recovery_install signing_auth signing_policy storage thermal thermal_boot main boot_jump)
 list(TRANSFORM _core PREPEND "${LC}/bootloader/src/")
 list(TRANSFORM _core APPEND ".c")
 add_executable(${_boot} ${_core} "${_crc_source}" "${LAUNCHCORE_SHA256_STM32_HAL_SOURCE}"
     "${LC}/bootloader/drivers/cortex_m/dwt_tick.c"
     "${CMAKE_SOURCE_DIR}/Bootloader/platform.c"
+    "${CMAKE_SOURCE_DIR}/Bootloader/thermal_board.c"
+    "${CMAKE_SOURCE_DIR}/Common/Src/thermal_u5.c"
     "${CMAKE_SOURCE_DIR}/Bootloader/storage_internal_flash.c"
     "${CMAKE_SOURCE_DIR}/Core/Src/system_stm32u5xx.c"
     "${CMAKE_SOURCE_DIR}/startup_stm32u535xx.s"
@@ -92,13 +97,24 @@ if(TC_SIGNING)
 else()
     launchcore_report_no_sign("${_boot}")
 endif()
-target_include_directories(${_boot} PRIVATE ${_lc_includes} "${CMAKE_SOURCE_DIR}/Core/Inc" "${_hal_inc}" ${_cmsis_inc})
-target_compile_definitions(${_boot} PRIVATE ${_lc_definitions} USE_HAL_DRIVER STM32U535xx)
+target_include_directories(${_boot} PRIVATE ${_lc_includes} "${CMAKE_SOURCE_DIR}/Common/Inc" "${CMAKE_SOURCE_DIR}/Core/Inc" "${_hal_inc}" ${_cmsis_inc})
+target_compile_definitions(${_boot} PRIVATE ${_lc_definitions} USE_HAL_DRIVER STM32U535xx TC_IN_BOOTLOADER=1)
 target_compile_options(${_boot} PRIVATE $<$<COMPILE_LANGUAGE:C>:-Os>)
-target_link_options(${_boot} PRIVATE -T "${CMAKE_SOURCE_DIR}/Bootloader/linker_bootloader.ld"
+# Runs from RAM, loaded there by the first stage from either copy.
+target_link_options(${_boot} PRIVATE -T "${CMAKE_SOURCE_DIR}/Bootloader/linker_bootloader_ram.ld"
     "-Wl,-Map=${_boot}.map" -Wl,--undefined=launchcore_signing_marker)
-set_property(TARGET ${_boot} APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/Bootloader/linker_bootloader.ld")
+set_property(TARGET ${_boot} APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/Bootloader/linker_bootloader_ram.ld")
 target_link_libraries(${_boot} m)
+
+# The first stage in page 0: written once over SWD and never updated, so
+# nothing here may change once boards carry it (board_config.h and
+# board_launchcore_config.h have the same numbers). Its stack ends where the
+# bootloader's RAM image begins.
+set(_first_stage ${CMAKE_PROJECT_NAME}FirstStage)
+launchcore_add_first_stage(${_first_stage} CHIP STM32U5
+    COPY_A ${BOARD_BOOTLOADER_COPY_A_BASE} COPY_B ${BOARD_BOOTLOADER_COPY_B_BASE}
+    COPY_SIZE ${BOARD_BOOTLOADER_COPY_SIZE}
+    RAM_BASE ${BOARD_RAM_BOOTLOADER} HANDOFF ${BOARD_RAM_HANDOFF} STACK ${BOARD_RAM_BOOTLOADER})
 
 # ---------------------------------------------------------------- artifacts
 set(_out "${CMAKE_BINARY_DIR}/${CMAKE_PROJECT_NAME}")
@@ -117,7 +133,14 @@ endfunction()
 tc_make_image(${CMAKE_PROJECT_NAME} A ${BOARD_SLOT_A_BASE} ${BOARD_VECTOR_TABLE})
 tc_make_image(${TC_APP_SLOT_B} B ${BOARD_SLOT_B_BASE} ${BOARD_SLOT_B_VECTOR_TABLE})
 
-set(_images ${CMAKE_PROJECT_NAME} ${TC_APP_SLOT_B})
+# The bootloader as an update; unsigned until sign_release.py signs it below.
+set(_bundle "${_out}.bootloader.lcbundle")
+add_custom_command(OUTPUT "${_bundle}"
+    COMMAND "${Python3_EXECUTABLE}" "${LC}/tools/mkbundle.py" --no-sign
+            --bootloader "${_boot}.bin" --bootloader-version "${TC_BOOTLOADER_VERSION}" --output "${_bundle}"
+    DEPENDS ${_boot} "${LC}/tools/mkbundle.py" VERBATIM)
+
+set(_images ${CMAKE_PROJECT_NAME} ${TC_APP_SLOT_B} "${_bundle}")
 if(TC_SIGNING)
     set(_pub_args)
     foreach(_p IN LISTS _pubs)
@@ -127,22 +150,37 @@ if(TC_SIGNING)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/sign_release.py"
                 --launchcore "${LC}" --key-file "${_key}" ${_pub_args}
                 --image "${_out}.slotA.launchcore.img" --image "${_out}.slotB.launchcore.img"
+                --bundle "${_bundle}"
                 --stamp "${CMAKE_BINARY_DIR}/signed.stamp"
         DEPENDS ${_images} "${CMAKE_SOURCE_DIR}/tools/sign_release.py" "${_key}"
-        COMMENT "Signing both images (Ed25519)" USES_TERMINAL VERBATIM)
+        COMMENT "Signing both images and the bootloader update (Ed25519)" USES_TERMINAL VERBATIM)
     list(APPEND _images "${CMAKE_BINARY_DIR}/signed.stamp")
 endif()
-# Covers both metadata pages, so a factory flash leaves no older boot record.
+# For SWD: the first stage and the bootloader (signed, in signing builds) in
+# both copies, marked CONFIRMED. mkbootfactory.py refuses a bootloader too big
+# for a copy.
+set(_first_stage_bin "$<TARGET_FILE_DIR:${_first_stage}>/${_first_stage}.bin")
+add_custom_command(OUTPUT "${_out}.bootloader.hex"
+    COMMAND "${Python3_EXECUTABLE}" "${LC}/tools/mkbootfactory.py"
+            --first-stage "${_first_stage_bin}" --first-stage-base "${LAUNCHCORE_INTERNAL_FLASH_BASE}"
+            --bundle "${_bundle}"
+            --copy ${BOARD_BOOTLOADER_COPY_A_BASE} --copy ${BOARD_BOOTLOADER_COPY_B_BASE}
+            --copy-size ${BOARD_BOOTLOADER_COPY_SIZE} --output "${_out}.bootloader.hex"
+    DEPENDS ${_first_stage} ${_images} "${LC}/tools/mkbootfactory.py" VERBATIM)
+# Everything for SWD in one flat file: first stage, slot A, both copies and
+# both metadata pages (so a factory flash leaves no older boot record).
 add_custom_command(OUTPUT "${_out}.factory.bin"
     COMMAND "${Python3_EXECUTABLE}" "${LC}/tools/mkfactory.py"
-            --bootloader "${_boot}.bin" --bootloader-base "${LAUNCHCORE_INTERNAL_FLASH_BASE}"
+            --bootloader "${_first_stage_bin}" --bootloader-base "${LAUNCHCORE_INTERNAL_FLASH_BASE}"
             --app "${_out}.slotA.launchcore.img" --app-base "${BOARD_SLOT_A_BASE}"
             --metadata-base "${BOARD_METADATA0_BASE}" --metadata1-base "${BOARD_METADATA1_BASE}"
             --metadata-size "${LAUNCHCORE_FLASH_ERASE_SIZE}" --output "${_out}.factory.bin"
-    DEPENDS ${_boot} ${_images} VERBATIM)
-add_custom_command(OUTPUT "${_out}.tcfw"
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/mkpackage.py"
-            --slot-a "${_out}.slotA.launchcore.img" --slot-b "${_out}.slotB.launchcore.img"
-            --app-version "${LAUNCHCORE_APP_VERSION}" --output "${_out}.tcfw"
-    DEPENDS ${_images} "${CMAKE_SOURCE_DIR}/tools/mkpackage.py" VERBATIM)
-add_custom_target(tc-package ALL DEPENDS "${_out}.factory.bin" "${_out}.tcfw")
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/overlay_hex.py"
+            --image "${_out}.factory.bin" --base "${LAUNCHCORE_INTERNAL_FLASH_BASE}" --hex "${_out}.bootloader.hex"
+    DEPENDS ${_first_stage} ${_images} "${_out}.bootloader.hex" "${CMAKE_SOURCE_DIR}/tools/overlay_hex.py" VERBATIM)
+add_custom_command(OUTPUT "${_out}.seds"
+    COMMAND "${Python3_EXECUTABLE}" "${LC}/tools/seds_package.py" make --board "${CMAKE_PROJECT_NAME}"
+            --image "A=${_out}.slotA.launchcore.img" --image "B=${_out}.slotB.launchcore.img"
+            --bootloader-bundle "${_bundle}" --output "${_out}.seds"
+    DEPENDS ${_images} "${LC}/tools/seds_package.py" VERBATIM)
+add_custom_target(tc-package ALL DEPENDS "${_out}.factory.bin" "${_out}.bootloader.hex" "${_out}.seds")

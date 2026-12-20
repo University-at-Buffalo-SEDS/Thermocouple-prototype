@@ -1,6 +1,6 @@
 //! The look shared with the SEDS ground station and FlightForge: the dark theme
 //! and tokens of the station's design_system.css and FlightForge's theme.rs.
-//! Keep the values equal to theirs.
+//! Keep the values equal to theirs. The H7 and the thermocouple board's UI have the same file.
 use eframe::egui::{self, Color32, CornerRadius, FontId, Response, RichText, Stroke, TextStyle, Ui, vec2};
 
 pub const PAGE: u32 = 0x030712;
@@ -15,6 +15,8 @@ pub const BUTTON_LINE: u32 = 0x5a6d89;
 pub const ACCENT: u32 = 0x7cc6ff;
 pub const ON_ACCENT: u32 = 0x04121f;
 pub const CURVE: u32 = 0x4c8dff;
+/// Analog channels: the first colours of the station's `series_color`.
+pub const CHANNELS: [u32; 4] = [0xf97316, 0x22d3ee, 0xa3e635, 0xf43f5e];
 /// The selected page in the navigation rail.
 const NAV: [u32; 3] = [0x16354a, 0x284c61, 0xb8e4f3];
 
@@ -204,6 +206,58 @@ pub fn chip<T: PartialEq>(ui: &mut Ui, current: &mut T, this: T, text: &str) {
     }
 }
 
+/// A choice that is on or off by itself, in its own colour while on.
+pub fn toggle(ui: &mut Ui, on: &mut bool, text: &str, ink: u32) -> Response {
+    let look = if *on { [0x11233a, ink, ink] } else { [SURFACE, LINE, MUTED] };
+    let response = filled(ui, true, text, look);
+    if response.clicked() {
+        *on = !*on;
+    }
+    response
+}
+
+/// A square check box; the widgets' usual corners would make it look like a radio button.
+pub fn check(ui: &mut Ui, enabled: bool, on: &mut bool, text: &str) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.spacing_mut().icon_width = 18.0;
+        ui.spacing_mut().icon_width_inner = 11.0;
+        let w = &mut ui.visuals_mut().widgets;
+        for widget in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active] {
+            widget.corner_radius = 4.into();
+        }
+        w.inactive.fg_stroke = Stroke::new(2.0_f32, colour(ACCENT));
+        ui.add_enabled(enabled, egui::Checkbox::new(on, RichText::new(text).color(colour(TEXT))))
+    })
+    .inner
+}
+
+/// A round light, drawn as an outline while off.
+pub fn lamp(ui: &mut Ui, on: bool, ink: Color32, name: &str, sense: egui::Sense) -> Response {
+    let size = ui.spacing().interact_size.y.min(28.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), sense);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, name));
+    let p = ui.painter();
+    let fill = if on { ink } else { colour(SURFACE_2) };
+    let edge = if on { ink } else { ink.gamma_multiply(0.5) };
+    p.circle(rect.center(), 9.0, fill, Stroke::new(1.5_f32, edge));
+    if response.has_focus() || (sense.senses_click() && response.hovered()) {
+        p.circle_stroke(rect.center(), 12.0, line(ACCENT));
+    }
+    response.on_hover_text(name)
+}
+
+/// One-line text input as tall as a button.
+pub fn text_field(ui: &mut Ui, enabled: bool, text: &mut String, width: f32, hint: &str) -> Response {
+    let edit = egui::TextEdit::singleline(text)
+        .desired_width(width.min(ui.available_width() - 2.0 * GAP))
+        .hint_text(hint)
+        .margin(egui::Margin::symmetric(GAP as i8, 0))
+        .min_size(vec2(0.0, BUTTON_MIN_HEIGHT))
+        .vertical_align(egui::Align::Center);
+    ui.add_enabled(enabled, edit)
+}
+
 /// A page in the navigation rail.
 pub fn nav_item(ui: &mut Ui, on: bool, text: &str, icon: impl FnOnce(&egui::Painter, egui::Rect, Stroke)) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), BUTTON_MIN_HEIGHT), egui::Sense::click());
@@ -226,16 +280,22 @@ pub fn nav_item(ui: &mut Ui, on: bool, text: &str, icon: impl FnOnce(&egui::Pain
 
 /// Equal metric tiles: label, value, and a small line below; they wrap in whole rows.
 pub fn tiles(ui: &mut Ui, all: &[(&str, String, String)]) {
+    tiles_coloured(ui, all, &[]);
+}
+
+/// As [`tiles`], with a label colour for each; the accent where none is given.
+pub fn tiles_coloured(ui: &mut Ui, all: &[(&str, String, String)], inks: &[u32]) {
     let fits = ((ui.available_width() + GAP) / (170.0 + GAP)) as usize;
     let columns = fits.clamp(1, all.len().max(1));
-    for row in all.chunks(columns) {
+    for (r, row) in all.chunks(columns).enumerate() {
         ui.columns(columns, |cols| {
-            for (ui, (label, value, small)) in cols.iter_mut().zip(row) {
+            for (c, (ui, (label, value, small))) in cols.iter_mut().zip(row).enumerate() {
+                let ink = inks.get(r * columns + c).copied().unwrap_or(ACCENT);
                 boxed(SURFACE, LINE, RADIUS, GROUP_GAP).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 4.0;
                     let one_line = |ui: &mut Ui, t: RichText| ui.add(egui::Label::new(t).truncate());
-                    one_line(ui, RichText::new(*label).size(TEXT_SM).color(colour(ACCENT)));
+                    one_line(ui, RichText::new(*label).size(TEXT_SM).color(colour(ink)));
                     one_line(ui, RichText::new(value).size(TEXT_XL).strong());
                     one_line(ui, RichText::new(small).size(TEXT_XS).color(colour(MUTED)));
                 });

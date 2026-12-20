@@ -1,8 +1,8 @@
-"""LaunchCore image and bundle header parsing (stdlib only).
+"""LaunchCore image header parsing (stdlib only).
 
 The signing, bundling and recovery tools themselves come from LaunchCore
-(build/<Config>/_deps/sedslaunchcore-src/tools); this module only reads the
-two on-disk formats so build.py and mkpackage.py can sanity-check artifacts.
+(build/<Config>/_deps/sedslaunchcore-src/tools); this module only reads
+the image header so build.py can show and check what it built.
 """
 
 from __future__ import annotations
@@ -29,18 +29,6 @@ IMAGE_FIELDS = (
 # image_flags (launchcore_image_flags_t)
 IMAGE_FLAG_SIGNED = 1 << 2
 IMAGE_FLAG_NOSIGN = 1 << 5
-# Ed25519 signature size of a signed bundle; 0 means unsigned (no-sign bench).
-BUNDLE_SIGNATURE_SIZE = 64
-
-# launchcore_bundle_header_t (bootloader/include/launchcore/bundle.h)
-BUNDLE_MAGIC = 0x4C43424E
-BUNDLE_VERSION = 1
-BUNDLE_HEADER = struct.Struct("<IHHIIIII32s64sIII32sI")
-BUNDLE_FIELDS = (
-    "magic", "version", "header_size", "total_size", "bootloader_offset", "bootloader_size",
-    "bootloader_version", "bootloader_crc32", "bootloader_sha256", "bootloader_signature",
-    "bootloader_signature_size", "app_offset", "app_size", "app_sha256", "header_crc32",
-)
 
 
 @dataclass(frozen=True)
@@ -83,21 +71,3 @@ def parse_image_header(image: bytes, verify_payload: bool = True) -> ImageHeader
             raise FormatError("LaunchCore image payload SHA-256 mismatch")
     return header
 
-
-def parse_bundle_header(data: bytes) -> dict:
-    """Parse and validate a LaunchCore update bundle header."""
-    if len(data) < BUNDLE_HEADER.size:
-        raise FormatError("bundle is shorter than its header")
-    header = dict(zip(BUNDLE_FIELDS, BUNDLE_HEADER.unpack_from(data)))
-    if header["magic"] != BUNDLE_MAGIC:
-        raise FormatError(f"bad bundle magic 0x{header['magic']:08X}")
-    if header["version"] != BUNDLE_VERSION:
-        raise FormatError(f"unsupported bundle version {header['version']}")
-    if zlib.crc32(data[:BUNDLE_HEADER.size - 4]) & 0xFFFFFFFF != header["header_crc32"]:
-        raise FormatError("bundle header CRC mismatch")
-    if header["header_size"] != BUNDLE_HEADER.size or header["total_size"] != len(data):
-        raise FormatError("bundle header_size/total_size do not match the file")
-    if header["bootloader_signature_size"] not in (0, BUNDLE_SIGNATURE_SIZE):
-        raise FormatError(f"bundle signature size {header['bootloader_signature_size']} is neither "
-                          f"{BUNDLE_SIGNATURE_SIZE} (Ed25519) nor 0 (unsigned); a LaunchCore 2.x bundle?")
-    return header

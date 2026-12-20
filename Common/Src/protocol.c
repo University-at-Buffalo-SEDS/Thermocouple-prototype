@@ -26,6 +26,7 @@ void proto_encode_status(const proto_status_t *s, uint8_t o[PROTO_STATUS_SIZE])
     wr_u32(o + 48, s->adc_inits);
     wr_u32(o + 52, s->samples);
     for (unsigned i = 0; i < 3u; ++i) wr_u32(o + 56u + 4u * i, s->uid[i]);
+    for (unsigned i = 0; i < 2u; ++i) wr_u32(o + 68u + 4u * i, s->slot_version[i]);
 }
 
 void proto_encode_sample(const measure_sample_t *s, uint8_t o[PROTO_SAMPLE_SIZE])

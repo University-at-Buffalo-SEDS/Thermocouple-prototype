@@ -1,6 +1,7 @@
 //! A simulated board behind the real protocol, for tests and for trying the UI
 //! without hardware (`--target sim`). Its readings are invented.
 use crate::framing::{Deframer, Frame, encode, encode_text};
+use crate::image::{Bootloader, Image};
 use crate::link::Transport;
 use crate::proto::*;
 use crate::swd::{SLOT_A_BASE, SLOT_B_BASE};
@@ -17,7 +18,14 @@ pub struct SimBoard {
     last_sample: Instant,
     last_status: Instant,
     seq: u32,
-    update: Option<(usize, Vec<u8>)>,
+    bootloader: u32,
+    /// The bootloader copy that runs: 0 = A, 1 = B.
+    copy: u8,
+    slot_version: [u32; 2],
+    /// Size, kind and data so far.
+    update: Option<(usize, u8, Vec<u8>)>,
+    /// Firmware that is installed and waits for the bootloader.
+    waiting: bool,
 }
 
 impl Default for SimBoard {
@@ -39,8 +47,21 @@ impl SimBoard {
             last_sample: now,
             last_status: now,
             seq: 0,
+            bootloader: 3,
+            copy: 0,
+            slot_version: [0x01_00_00_00, NO_VERSION],
             update: None,
+            waiting: false,
         }
+    }
+
+    /// Into the newest firmware. The real board takes a little longer.
+    fn restart(&mut self) {
+        if std::mem::take(&mut self.waiting) {
+            self.slot ^= 1;
+            self.version = self.slot_version[self.slot as usize];
+        }
+        self.started = Instant::now();
     }
 
     fn sample(&mut self) -> Sample {
@@ -75,9 +96,10 @@ impl SimBoard {
         Status {
             uptime_ms: self.started.elapsed().as_millis() as u32,
             app_version: self.version,
-            bootloader_version: 3,
+            bootloader_version: self.bootloader,
             reset_flags: 1 << 27,
-            flags: 0b1110_1000_0111,
+            // Two bootloader copies, like the real board (it confirms the trial at once).
+            flags: 0b1110_1000_0111 | FLAG_TWO_COPIES | if self.copy == 1 { FLAG_COPY_B } else { 0 },
             sysclk_hz: 48_000_000,
             protocol: 1,
             slot: self.slot,
@@ -93,6 +115,7 @@ impl SimBoard {
             adc_inits: 1,
             samples: self.seq,
             uid: [1, 2, 3],
+            slot_version: self.slot_version,
         }
     }
 
@@ -100,9 +123,9 @@ impl SimBoard {
         let mut status = 0;
         let mut expected = 0;
         match b[0] {
-            1 => self.update = Some((u32_at(b, 1) as usize, Vec::new())),
+            1 if b.len() == 6 => self.update = Some((u32_at(b, 1) as usize, b[5], Vec::new())),
             2 => match &mut self.update {
-                Some((total, data)) => {
+                Some((total, _, data)) => {
                     let (at, part) = (u32_at(b, 1) as usize, &b[5..]);
                     if at == data.len() && at + part.len() <= *total {
                         data.extend(part);
@@ -113,15 +136,32 @@ impl SimBoard {
                 }
                 None => status = 2,
             },
-            3 => match self.update.take().map(|(_, d)| crate::image::Image::parse(d)) {
-                Some(Ok(i)) => {
-                    self.slot ^= 1;
-                    self.version = i.header.packed_version();
+            3 if b.len() == 2 => {
+                let ok = match self.update.take() {
+                    Some((_, 0, d)) => Image::parse(d).map(|i| {
+                        self.slot_version[self.slot as usize ^ 1] = i.header.packed_version();
+                        self.waiting = true;
+                    }),
+                    Some((_, _, d)) => Bootloader::parse(d).map(|l| {
+                        self.bootloader = l.version;
+                        self.copy ^= 1; // into the copy that did not run
+                    }),
+                    None => Err(anyhow::anyhow!("nothing sent")),
+                };
+                match ok {
+                    Ok(()) if b[1] == 0 => self.restart(),
+                    Ok(()) => {}
+                    Err(_) => status = 6,
                 }
-                _ => status = 6,
-            },
-            4 => self.update = None,
-            _ => expected = self.update.as_ref().map_or(0, |u| u.1.len() as u32),
+            }
+            4 => {
+                self.update = None;
+                if self.waiting {
+                    self.restart();
+                }
+            }
+            5 => expected = self.update.as_ref().map_or(0, |u| u.2.len() as u32),
+            _ => status = 1,
         }
         let target = self.slot ^ 1;
         OtaReply {

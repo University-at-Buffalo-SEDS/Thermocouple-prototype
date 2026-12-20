@@ -1,6 +1,6 @@
 //! Desktop UI.
-use crate::client::Event;
-use crate::image::Update;
+use crate::client::{Event, Progress};
+use crate::image::{Update, UpdateKind};
 use crate::link::Target;
 use crate::proto::*;
 use crate::worker::{Notice, Request, Worker};
@@ -8,8 +8,9 @@ use crate::theme::*;
 use eframe::egui::{self, RichText, Stroke, vec2};
 use egui_plot::{Line, Plot, PlotPoints};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 /// Below this the rail becomes a row of tabs, as in the ground station.
 const RAIL_FROM_WIDTH: f32 = 900.0;
@@ -28,6 +29,12 @@ fn shown_unit(unit: &str) -> &str {
         "ohm" => "Ω",
         other => other,
     }
+}
+
+/// The first letter in upper case.
+fn sentence(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -97,6 +104,76 @@ enum Plotted {
     ColdJunction,
 }
 
+/// The Update page.
+struct Ota {
+    path: String,
+    file: Option<Update>,
+    loaded: Result<String, String>,
+    kind: UpdateKind,
+    /// Nobody has chosen: [`Update::kind_for`] does.
+    auto: bool,
+    running: bool,
+    sent: bool,
+    started: Instant,
+    progress: Progress,
+    /// KiB/s
+    rate: f32,
+    result: Option<Result<String, String>>,
+    log: Vec<String>,
+}
+
+impl Default for Ota {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            file: None,
+            loaded: Ok(String::new()),
+            kind: UpdateKind::Application,
+            auto: true,
+            running: false,
+            sent: false,
+            started: Instant::now(),
+            progress: Progress::default(),
+            rate: 0.0,
+            result: None,
+            log: Vec::new(),
+        }
+    }
+}
+
+impl Ota {
+    fn load(&mut self) {
+        match Update::load(Path::new(self.path.trim())) {
+            Ok(u) => {
+                (self.kind, self.auto) = (u.default_kind(), true);
+                self.loaded = Ok(u.describe());
+                self.file = Some(u);
+            }
+            Err(e) => {
+                self.loaded = Err(format!("{e:#}"));
+                self.file = None;
+            }
+        }
+        (self.progress, self.sent, self.result) = (Progress::default(), false, None);
+    }
+
+    fn offers(&self, kind: UpdateKind) -> bool {
+        self.file.as_ref().is_some_and(|u| u.offers(kind))
+    }
+
+    /// Why the board would not take the chosen part of the file.
+    fn obstacle(&self, s: &Status) -> Option<String> {
+        let file = self.file.as_ref()?;
+        if s.flags & FLAG_SIGNING != 0 && !file.signed() {
+            return Some("This board accepts only signed updates and the file is unsigned.".into());
+        }
+        if self.kind == UpdateKind::Application {
+            return None;
+        }
+        file.bootloader_skipped(s.bootloader_version).map(|why| format!("{}.", sentence(&why)))
+    }
+}
+
 pub struct App {
     worker: Worker,
     sources: Vec<(Target, String)>,
@@ -120,12 +197,11 @@ pub struct App {
     log: VecDeque<(Tone, String)>,
     partial: String,
     recording: Option<(PathBuf, u64)>,
-    update: Option<(PathBuf, Update)>,
-    progress: Option<f32>,
+    ota: Ota,
     screenshots: Option<Screenshots>,
 }
 
-pub fn run(target: Option<Target>, size: [f32; 2], screenshots: Option<PathBuf>) -> anyhow::Result<()> {
+pub fn run(target: Option<Target>, size: [f32; 2], screenshots: Option<PathBuf>, file: Option<PathBuf>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([420.0, 420.0]),
         ..Default::default()
@@ -138,6 +214,10 @@ pub fn run(target: Option<Target>, size: [f32; 2], screenshots: Option<PathBuf>)
             set_look(&cc.egui_ctx);
             let mut app = App::new(Worker::start(move || ctx.request_repaint()), target);
             app.screenshots = screenshots.map(Screenshots::new);
+            if let Some(f) = file {
+                app.ota.path = f.display().to_string();
+                app.ota.load();
+            }
             Ok(Box::new(app))
         }),
     )
@@ -172,14 +252,18 @@ impl App {
             log: VecDeque::new(),
             partial: String::new(),
             recording: None,
-            update: None,
-            progress: None,
+            ota: Ota::default(),
             screenshots: None,
         }
     }
 
     fn send(&self, r: Request) {
         self.worker.tx.send(r).ok();
+    }
+
+    fn update_line(&mut self, tone: Tone, text: &str) {
+        self.ota.log.push(text.to_string());
+        self.line(tone, format!("update: {text}"));
     }
 
     fn line(&mut self, tone: Tone, text: impl Into<String>) {
@@ -211,7 +295,23 @@ impl App {
                     self.problem = Some(t);
                 }
                 Notice::Recording(r) => self.recording = r,
-                Notice::UpdateProgress(p) => self.progress = p,
+                Notice::UpdateProgress(p) => {
+                    self.ota.progress = p;
+                    self.ota.rate = p.done as f32 / 1024.0 / self.ota.started.elapsed().as_secs_f32().max(0.001);
+                }
+                Notice::UpdateSent => {
+                    self.ota.sent = true;
+                    self.update_line(Tone::Ok, "sent; the board restarts");
+                }
+                Notice::UpdateEnd(r) => {
+                    let (tone, text) = match &r {
+                        Ok(()) => (Tone::Ok, "Installed and confirmed.".to_string()),
+                        Err(e) => (Tone::Danger, sentence(e)),
+                    };
+                    self.update_line(tone, &text);
+                    self.ota.running = false;
+                    self.ota.result = Some(r.map(|()| text.clone()).map_err(|_| text));
+                }
                 Notice::Report(t) => self.report = t,
                 Notice::Board(e) => self.event(e),
             }
@@ -254,6 +354,9 @@ impl App {
                     } else {
                         Tone::Neutral
                     };
+                    if line.contains("] update: ") {
+                        self.ota.log.push(line.clone());
+                    }
                     self.line(tone, line);
                 }
             }
@@ -607,11 +710,14 @@ impl App {
             if s.flags & FLAG_HSE_OK == 0 {
                 note(ui, Tone::Warn, "The crystal Y2 does not run; the board uses its internal oscillator.");
             }
+            if let Some(text) = s.thermal_warning() {
+                note(ui, Tone::Warn, &text);
+            }
             card(ui, |ui| {
                 title(ui, "Details");
                 ui.spacing_mut().interact_size.y = 24.0;
                 let rows = [
-                    ("Bootloader", format!("v{}, boot attempt {}", s.bootloader_version, s.boot_attempts)),
+                    ("Bootloader", format!("v{}, {}, boot attempt {}", s.bootloader_version, s.bootloader_copy_text(), s.boot_attempts)),
                     ("ADC", format!("ID 0x{:02X}, {} frames, {} starts", s.adc_id, s.adc_frames, s.adc_inits)),
                     ("State", s.flag_names()),
                     ("UID", format!("{:08X}{:08X}{:08X}", s.uid[2], s.uid[1], s.uid[0])),
@@ -662,47 +768,140 @@ impl App {
         if let Some(s) = &self.status {
             let state = if s.flags & FLAG_CONFIRMED != 0 { "confirmed" } else { "on trial" };
             let accepts = if s.flags & FLAG_SIGNING != 0 { "signed" } else { "any" };
+            let slot = |i: usize| match s.slot_version[i] {
+                NO_VERSION => ("–".to_string(), "free".to_string()),
+                v if s.slot as usize == i => (version_text(v), "running".into()),
+                v => (version_text(v), "the one before".into()),
+            };
+            let ((a, a_note), (b, b_note)) = (slot(0), slot(1));
             tiles(
                 ui,
                 &[
                     ("Running now", version_text(s.app_version), format!("slot {}, {state}", s.slot_name())),
+                    ("Slot A", a, a_note),
+                    ("Slot B", b, b_note),
                     ("Bootloader", format!("v{}", s.bootloader_version), format!("accepts {accepts} firmware")),
                 ],
             );
         }
-        card(ui, |ui| {
-            title(ui, "Install firmware");
+        card(ui, |ui| self.install_controls(ui));
+        if !self.ota.log.is_empty() {
+            card(ui, |ui| {
+                title(ui, "Log");
+                egui::ScrollArea::vertical().id_salt("update log").stick_to_bottom(true).auto_shrink([false, true]).max_height(320.0).show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for l in &self.ota.log {
+                            code(ui, l);
+                        }
+                    },
+                );
+            });
+        }
+    }
+
+    fn install_controls(&mut self, ui: &mut egui::Ui) {
+        let ota = &mut self.ota;
+        title(ui, "Install firmware");
+        if ota.kind != UpdateKind::Bootloader {
             muted(ui, "The new firmware starts on trial. If it does not confirm itself, the board returns to the present one.");
-            if let Some((path, u)) = &self.update {
-                ui.label(path.file_name().unwrap_or_default().to_string_lossy()).on_hover_text(path.display().to_string());
-                muted(ui, u.describe());
+        }
+        let mut load = false;
+        ui.horizontal_wrapped(|ui| {
+            let r = text_field(ui, !ota.running, &mut ota.path, 2.0 * CONTROL_WIDTH, ".seds, .launchcore.img or .lcbundle");
+            load |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.add_enabled(!ota.running, egui::Button::new("Choose…")).clicked()
+                && let Some(p) = rfd::FileDialog::new()
+                    .add_filter("firmware", &["seds", "img", "lcbundle"])
+                    .add_filter("all", &["*"])
+                    .pick_file()
+            {
+                ota.path = p.display().to_string();
+                load = true;
             }
+            let named = !ota.running && !ota.path.trim().is_empty();
+            load |= ui
+                .add_enabled(named, egui::Button::new("Read file"))
+                .on_hover_text("Read the file again after a new build")
+                .clicked();
+        });
+        if load {
+            ota.load();
+        }
+        match &ota.loaded {
+            Ok(m) if !m.is_empty() => muted(ui, sentence(m)),
+            Err(e) => note(ui, Tone::Danger, e),
+            _ => {}
+        }
+        let installed = self.status.as_ref().map(|s| s.bootloader_version);
+        if let (Some(file), Some(v), true) = (&ota.file, installed, ota.auto && !ota.running) {
+            ota.kind = file.kind_for(v);
+        }
+        form_row(ui, "Install", "", |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(self.progress.is_none(), egui::Button::new("Choose a package (.tcfw)…")).clicked()
-                    && let Some(p) = rfd::FileDialog::new().add_filter("firmware", &["tcfw", "img"]).pick_file()
-                {
-                    match Update::load(&p) {
-                        Ok(u) => self.update = Some((p, u)),
-                        Err(e) => self.problem = Some(format!("{e:#}")),
-                    }
-                }
-                let ready = self.connected.is_some() && self.progress.is_none();
-                if let Some((_, u)) = &self.update
-                    && primary(ui, ready, "Update the board").clicked()
-                {
-                    self.send(Request::Update(Box::new(u.clone())));
-                }
-                if self.progress.is_some() && danger(ui, true, "Cancel").clicked() {
-                    self.worker.cancel.store(true, Ordering::Relaxed);
+                for (kind, text) in [
+                    (UpdateKind::Application, "Firmware"),
+                    (UpdateKind::Bootloader, "Bootloader"),
+                    (UpdateKind::Combined, "Both"),
+                ] {
+                    let can = ota.offers(kind) && !ota.running;
+                    let before = ota.kind;
+                    ui.add_enabled_ui(can, |ui| chip(ui, &mut ota.kind, kind, text));
+                    ota.auto &= ota.kind == before;
                 }
             });
-            if self.update.is_some() && self.connected.is_none() {
+        });
+        let obstacle = if ota.running { None } else { self.status.as_ref().and_then(|s| ota.obstacle(s)) };
+        if let Some(o) = &obstacle {
+            // After a successful update it is simply the result.
+            if ota.result.is_none() {
+                note(ui, Tone::Warn, o);
+            }
+        } else if ota.kind != UpdateKind::Application {
+            note(
+                ui,
+                Tone::Info,
+                "The new bootloader goes into the copy that does not run and starts once on trial. The board keeps it when the firmware confirms itself, and goes back to the old one otherwise.",
+            );
+        }
+        if ota.auto
+            && !ota.running
+            && ota.result.is_none()
+            && ota.kind == UpdateKind::Application
+            && let Some(why) = ota.file.as_ref().zip(installed).and_then(|(f, v)| f.bootloader_skipped(v))
+        {
+            muted(ui, format!("Firmware only: {why}."));
+        }
+        ui.horizontal_wrapped(|ui| {
+            let ready = !ota.running && self.connected.is_some() && ota.offers(ota.kind) && obstacle.is_none();
+            if primary(ui, ready, "Update the board").clicked()
+                && let Some(file) = ota.file.clone()
+            {
+                (ota.running, ota.sent, ota.result) = (true, false, None);
+                (ota.progress, ota.started) = (Progress::default(), Instant::now());
+                ota.log.clear();
+                self.worker.tx.send(Request::Update(Box::new(file), ota.kind)).ok();
+            }
+            if ota.running && !ota.sent && danger(ui, true, "Cancel").clicked() {
+                self.worker.cancel.store(true, Ordering::Relaxed);
+            }
+            if self.connected.is_none() && !ota.running {
                 muted(ui, "Connect to the board first.");
             }
-            if let Some(p) = self.progress {
-                ui.add(egui::ProgressBar::new(p).show_percentage().fill(colour(CURVE)));
-            }
         });
+        let p = ota.progress;
+        if p.total > 0 {
+            ui.add(egui::ProgressBar::new(p.done as f32 / p.total as f32).show_percentage().fill(colour(CURVE)));
+            let kib = |n: usize| n as f32 / 1024.0;
+            muted(ui, format!("{:.1} of {:.1} KiB, {:.1} KiB/s, {} retries", kib(p.done), kib(p.total), ota.rate, p.retries));
+        }
+        match &ota.result {
+            Some(Ok(t)) => note(ui, Tone::Ok, t),
+            Some(Err(t)) => note(ui, Tone::Danger, t),
+            None if ota.sent => muted(ui, "The board restarts and tries it. This takes about 10 s."),
+            None => {}
+        }
     }
 
     fn console(&mut self, ui: &mut egui::Ui) {
@@ -866,5 +1065,38 @@ mod tests {
             app.edit.f[F_SH_A] = sensor as f32 * 0.001;
             draw(&mut app);
         }
+    }
+
+    #[test]
+    fn update_page_installs_both() {
+        use crate::image::{Bootloader, Image, tests::bundle, tests::image};
+        let mut app = App::new(Worker::start(|| {}), Some(Target::Sim));
+        let until = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !done(app) {
+                assert!(Instant::now() < end, "{:?}", app.log);
+                app.receive();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut app, &|a| a.status.is_some());
+        let images = [crate::swd::SLOT_A_BASE, crate::swd::SLOT_B_BASE];
+        let file = |bootloader| Update {
+            images: images.map(|b| Image::parse(image(b, [2, 0, 0], 5000)).unwrap()).to_vec(),
+            bootloader: Some(Bootloader::parse(bundle(bootloader, 3000)).unwrap()),
+        };
+        app.ota.kind = UpdateKind::Combined;
+        app.ota.file = Some(file(3));
+        assert!(app.ota.obstacle(app.status.as_ref().unwrap()).unwrap().contains("already installed"));
+        app.ota.file = Some(file(4));
+        assert_eq!(app.ota.obstacle(app.status.as_ref().unwrap()), None);
+
+        app.ota.running = true;
+        app.send(Request::Update(Box::new(file(4)), UpdateKind::Combined));
+        until(&mut app, &|a| a.ota.result.is_some());
+        assert_eq!(app.ota.result, Some(Ok("Installed and confirmed.".into())));
+        assert!(!app.ota.running && app.ota.progress.done == app.ota.progress.total);
+        let s = app.status.clone().unwrap();
+        assert_eq!((s.slot, s.bootloader_version, s.slot_version), (1, 4, [1 << 24, 2 << 24]));
     }
 }

@@ -94,6 +94,11 @@ def write_command(cli: str, connect: str, files: Sequence[tuple[Path, int]], res
     return cmd
 
 
+def reset_command(cli: str) -> list[str]:
+    """One software reset, nothing else."""
+    return [cli, "-c", "port=SWD", "mode=HOTPLUG", "-rst"]
+
+
 def read_command(cli: str, address: int, size: int, output: Path) -> list[str]:
     """Reads memory while the CPU runs on (HOTPLUG: no reset, no halt)."""
     return [cli, "-c", "port=SWD", "mode=HOTPLUG", "-u", f"0x{address:08X}", f"0x{size:X}", str(output)]

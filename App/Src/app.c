@@ -6,6 +6,7 @@
 #include "board_config.h"
 #include "boot_confirm.h"
 #include "launchcore/boot_info.h"
+#include "launchcore/read_guard.h"
 #include "launchcore/update.h"
 #include "link_framing.h"
 #include "main.h"
@@ -13,6 +14,8 @@
 #include "ota.h"
 #include "protocol.h"
 #include "settings.h"
+#include "launchcore/thermal.h"
+#include "thermal_u5.h"
 #include "swd_link.h"
 #include "usb_cdc.h"
 #include "wire.h"
@@ -20,6 +23,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 typedef enum { LINK_USB = 0, LINK_SWD = 1, LINK_COUNT = 2 } link_t;
 
@@ -28,14 +32,27 @@ static measure_t s_measure;
 static tc_config_t s_cfg;
 static link_deframer_t s_deframer[LINK_COUNT];
 static launchcore_boot_info_t s_boot;
-static bool s_boot_valid, s_usb_started, s_confirmed, s_confirm_requested;
+static bool s_boot_valid, s_usb_started, s_confirmed, s_confirm_requested, s_critical;
 static uint32_t s_host_frames, s_confirm_retry_ms, s_reset_at_ms;
 static float s_vdd = NAN, s_mcu_temp = NAN;
 static uint8_t s_seq;
 
+/* NMI (Core/Src/stm32u5xx_it.c): a double ECC error in flash, which a power
+ * loss can leave in a bootloader copy's mark. Cleared and counted, so the
+ * guarded read that met it sees it; nothing else here raises an NMI. */
+void board_nmi(void)
+{
+    launchcore_flash_ecc_nmi();
+}
+
 uint8_t app_slot(void)
 {
     return (uint32_t)(uintptr_t)g_pfnVectors >= BOARD_SLOT_B_BASE ? 1u : 0u;
+}
+
+uint32_t app_bootloader_version(void)
+{
+    return s_boot_valid ? s_boot.bootloader_version : 0u;
 }
 
 void app_log(const char *fmt, ...)
@@ -73,6 +90,13 @@ static void broadcast(uint8_t type, const uint8_t *body, size_t len)
     for (unsigned i = 0; i < LINK_COUNT; ++i) send_on((link_t)i, type, s_seq, body, len);
 }
 
+/* The bootloader's thermal flags (boot-info 1.1), 0 if it reported none. */
+static uint8_t boot_thermal_flags(void)
+{
+    if (!s_boot_valid || !launchcore_boot_info_has_field(&s_boot, LAUNCHCORE_BOOT_INFO_SIZE_V1_1)) return 0u;
+    return (s_boot.thermal_flags & LAUNCHCORE_THERMAL_FLAG_ACTIVE) != 0u ? s_boot.thermal_flags : 0u;
+}
+
 static void status_body(uint8_t out[PROTO_STATUS_SIZE])
 {
     uint32_t flags = 0u;
@@ -89,10 +113,22 @@ static void status_body(uint8_t out[PROTO_STATUS_SIZE])
     if (s_usb_started) flags |= STATUS_USB_STARTED;
     if (s_confirmed) flags |= STATUS_CONFIRMED;
     if (LAUNCHCORE_SIGNING) flags |= STATUS_SIGNING;
+    if (s_mcu_temp >= LAUNCHCORE_THERMAL_HOT_DC / 10.0f) flags |= STATUS_HOT;
+    const uint8_t boot_thermal = boot_thermal_flags();
+    if ((boot_thermal & LAUNCHCORE_THERMAL_FLAG_AFTER_SHUTDOWN) != 0u) flags |= STATUS_AFTER_THERMAL_SHUTDOWN;
+    if ((boot_thermal & LAUNCHCORE_THERMAL_FLAG_SLOWED) != 0u) flags |= STATUS_BOOT_SLOWED;
+    if (s_critical) flags |= STATUS_CRITICAL;
+    if (s_boot_valid && (s_boot.boot_flags & LAUNCHCORE_BOOT_INFO_FLAG_TWO_COPIES) != 0u) {
+        flags |= STATUS_TWO_COPIES;
+        if ((s_boot.boot_flags & LAUNCHCORE_BOOT_INFO_FLAG_COPY_B) != 0u) flags |= STATUS_COPY_B;
+        if ((s_boot.boot_flags & LAUNCHCORE_BOOT_INFO_FLAG_COPY_TRIAL) != 0u) flags |= STATUS_COPY_TRIAL;
+    }
+    uint32_t versions[2];
+    ota_slot_versions(versions);
     const proto_status_t s = {
         .uptime_ms = HAL_GetTick(),
         .app_version = TC_APP_VERSION,
-        .bootloader_version = s_boot_valid ? s_boot.bootloader_version : 0u,
+        .bootloader_version = app_bootloader_version(),
         /* The bootloader saw the flags first, but does not clear them. */
         .reset_flags = g_board.reset_flags,
         .flags = flags,
@@ -110,6 +146,7 @@ static void status_body(uint8_t out[PROTO_STATUS_SIZE])
         .adc_inits = s_measure.adc.resets,
         .samples = s_measure.sample.seq,
         .uid = {board_uid(0), board_uid(1), board_uid(2)},
+        .slot_version = {versions[0], versions[1]},
     };
     proto_encode_status(&s, out);
 }
@@ -244,6 +281,50 @@ static void poll_links(uint32_t now)
     }
 }
 
+/* ------------------------------------------------------------------ thermal */
+
+static void log_boot_thermal(void)
+{
+    const uint8_t f = boot_thermal_flags();
+    if (f == 0u) return;
+    if ((f & LAUNCHCORE_THERMAL_FLAG_UNREADABLE) != 0u) {
+        app_log("thermal: the bootloader could not read the chip temperature");
+    } else if ((f & (LAUNCHCORE_THERMAL_FLAG_SLOWED | LAUNCHCORE_THERMAL_FLAG_HOT)) != 0u) {
+        app_log("thermal: bootloader read %d.%d C (hottest %d.%d C), step %u of %u", s_boot.thermal_temp_dc / 10,
+                abs(s_boot.thermal_temp_dc % 10), s_boot.thermal_max_dc / 10, abs(s_boot.thermal_max_dc % 10),
+                s_boot.thermal_step, s_boot.thermal_steps ? s_boot.thermal_steps - 1u : 0u);
+    }
+    if ((f & LAUNCHCORE_THERMAL_FLAG_AFTER_SHUTDOWN) != 0u)
+        app_log("thermal: this start follows a power-down for heat");
+}
+
+/* At the critical temperature on two readings in a row (one bad ADC reading
+ * must not power the board down): say so on both links, give the host a moment
+ * to read it, then power down. The watchdog wakes the chip every 4 s and the
+ * bootloader keeps it down while it is at or above LAUNCHCORE_THERMAL_RESTART_DC
+ * (Common/Inc/thermal_u5.h). */
+static void check_critical(void)
+{
+    static unsigned s_hot_reads;
+    if (!(s_mcu_temp >= LAUNCHCORE_THERMAL_CRITICAL_DC / 10.0f)) {
+        s_hot_reads = 0u;
+        return;
+    }
+    if (++s_hot_reads < 2u) return;
+    s_critical = true;
+    app_log("thermal: chip at %.1f C, critical (%d C): powering down", (double)s_mcu_temp,
+            LAUNCHCORE_THERMAL_CRITICAL_DC / 10);
+    uint8_t body[PROTO_STATUS_SIZE];
+    status_body(body);
+    broadcast(MSG_STATUS, body, sizeof(body));
+    const uint32_t start = HAL_GetTick();
+    while (HAL_GetTick() - start < 500u) {
+        board_watchdog_feed();
+        poll_links(HAL_GetTick());
+    }
+    thermal_u5_power_down();
+}
+
 /* ------------------------------------------------------------------ main loop */
 
 static void poll_confirm(uint32_t now)
@@ -278,6 +359,7 @@ void fw_run(void)
     if (board_crash_valid())
         app_log("last crash: pc 0x%08lX, cfsr 0x%08lX, %lu in total", (unsigned long)board_crash()->pc,
                 (unsigned long)board_crash()->cfsr, (unsigned long)board_crash()->count);
+    log_boot_thermal();
     measure_init(&s_measure, &g_board_ads_port, &s_cfg, HAL_GetTick());
 
     uint32_t status_ms = 0u, sample_ms = 0u, faults = 0u;
@@ -310,6 +392,7 @@ void fw_run(void)
             uint8_t body[PROTO_STATUS_SIZE];
             status_ms = now;
             if (!board_mcu_supply(&s_vdd, &s_mcu_temp)) s_vdd = s_mcu_temp = NAN;
+            check_critical();
             status_body(body);
             broadcast(MSG_STATUS, body, sizeof(body));
         }

@@ -1,18 +1,26 @@
 # Hardware tests
 
 A small separate firmware (`HwTest/`) that tests the board itself before the
-main firmware goes on. It has no bootloader, and it needs only the ST-Link on
-J5: the report is read out of RAM over SWD. It uses the same CubeMX set-up code
-as the application, so an `.ioc` edit applies to both.
+main firmware goes on. It is built on SEDS SparkCore (pinned in
+`cmake/sparkcore_fetch.cmake`), the test framework every SEDS board shares: its
+runner, result lines, sweeps, benchmarks and host tool. The board keeps its
+tests (`HwTest/Src/test_*.c`), their list in `HwTest/board.json` and the port in
+`HwTest/Src/port.c`. It has no bootloader, and it needs only the ST-Link on
+J5: the report comes over SWD. It uses the same CubeMX set-up code as the
+application, so an `.ioc` edit applies to both.
 
 ```sh
 ./build.py hwtest -h                     # lists every test
 ./build.py hwtest --all --run            # everything that needs no extra connection
 ./build.py hwtest --adc --input --run    # any combination
 ./build.py hwtest --usb --run            # with a USB data cable to a computer
+./build.py hwtest --all --all-bench --run   # then the benchmarks, if every test passed
+./build.py hwtest --all --run --sparkcore ../SEDSSparkCore   # another SparkCore checkout
 ```
 
-Without `--run` it only builds `build/HwTest/TC-HwTest.bin`.
+Without `--run` it only builds `build/HwTest/TC-HwTest.bin`. With `--run` it
+flashes that over the ST-Link and starts SparkCore's host tool, which needs
+OpenOCD (`brew install open-ocd`); it resets the board through the probe.
 
 ## Before you start
 
@@ -21,13 +29,37 @@ Without `--run` it only builds `build/HwTest/TC-HwTest.bin`.
   voltage (VTref) needs the board's 3V3 too.
 - Power the board from the battery connector *or* from USB, never from both
   ([hardware-notes.md](hardware-notes.md#4-vbus-and-vbat-are-one-net)).
-- `--run` **replaces the bootloader** and the start of slot A. Settings stay.
-  Afterwards: `./build.py flash`.
+- `--run` **replaces the first stage** and the start of slot A (the image may
+  use up to 128 KiB). Bootloader copy A, the boot records and the settings
+  stay. Afterwards: a full `./build.py flash`, not `--stage app` or
+  `--stage bootloader`.
+
+## The live view
+
+`--run` opens SparkCore's live view in the terminal: the tests on the left
+(done, running, coming, then the benchmarks), every step of the chosen test on
+the right, and below it what the board sent. Tab moves between the panes, ↑ ↓
+choose a test or scroll, `f` follows the running test, `o` shows the board's
+output full height, `r` runs again, `q` quits. SparkCore's
+`docs/host-tools.md` has every key.
+
+Each run is saved in `build/HwTest/runs/` as text and as JSON, with the
+firmware version and every measured value. SparkCore reopens and compares them:
+
+```sh
+python3 .deps/sparkcore-v0.1.1/tools/sparkcore.py view build/HwTest/runs/<run>.json
+python3 .deps/sparkcore-v0.1.1/tools/sparkcore.py compare <old>.json <new>.json
+python3 .deps/sparkcore-v0.1.1/tools/sparkcore.py sim --board HwTest --hang adc   # no board needed
+```
+
+`--no-tui` prints plain text instead, as does a run without a terminal (a
+script or CI).
 
 ## Reading the result
 
 ```
 [input] sensor terminals: bias, filter resistors, ADC pins
+  ..    measuring the bias of both terminals
   --    terminals open
   ok    IN_P bias, R1 and R2: 2.190 V (1.95 to 2.45)
   FAIL  ADC pins 7 and 8 both reach TS_N (2310 mV, limit 100)
@@ -35,10 +67,13 @@ Without `--run` it only builds `build/HwTest/TC-HwTest.bin`.
 HWTEST RESULT: FAIL (3 passed, 1 failed, 0 skipped)
 ```
 
-(An example of the format, not a measurement.) `build.py` exits with 0 (pass),
-1 (fail), 2 (could not build, flash or connect) or 3 (incomplete). A test that
-hangs is ended by the watchdog after 4 s and reported as
-`FAIL (hung, watchdog reset)`; the remaining tests still run.
+(An example of the format, not a measurement; `..` says what comes next, `warn`
+a fault the board works without: shown, but the test still passes.) `build.py` exits with 0 (pass),
+1 (fail or no answer), 2 (could not build, flash or connect) or 3 (incomplete).
+A test that hangs is ended by the watchdog after 4 s, and one that crashes the
+CPU by the board's fault handler; either is reported as
+`FAIL (hung, watchdog reset)`, with the fault address after a crash, and the remaining tests still run. A test that sweeps a
+bus says how far it passed (`adc PASS, passed up to 6.0 MHz`).
 
 The report repeats its last line every 10 s. `tc-ui` shows it as well:
 `./build.py ui -- hwtest` follows it, `--rerun` starts it again, and the
@@ -59,8 +94,11 @@ bootloader relies on, 3V3 and die temperature.
 The 32.768 kHz oscillator Y1 runs, and agrees with Y2 within 250 ppm.
 
 ### `adc`
-The ADS122S14 answers with its ID; 512 register writes are read back with CRC;
-offset and noise with internally shorted inputs; die temperature. Garbage or a
+The ADS122S14 answers with its ID; at every SPI1 clock from 187.5 kHz to
+6 MHz (the application's, and the fastest step under the part's 10 MHz), 512
+register writes are read back with CRC; offset and noise with internally
+shorted inputs; die temperature. The application's 6 MHz is put back after the
+sweep. Garbage or a
 constant 0xFF points at SCLK, MISO, MOSI or CS (PA5, PA6, PA7, PB0).
 
 ### `supply`
@@ -79,7 +117,8 @@ an unmodified board it has none, which is reported but is not a failure
 
 ### `can`
 200 pulses of 2 µs through the CAN transceiver and back. TXD and RXD are
-crossed on this board, so this proves U1 works, not that CAN is usable.
+crossed on this board, so this proves U1 works, not that CAN is usable; the
+test passes with a warning saying so.
 
 ### `gpio`
 The two J7 pins: shorts to GND, to 3V3 and to each other. Unplug J7 first.
@@ -87,3 +126,10 @@ The two J7 pins: shorts to GND, to 3V3 and to each other. Unplug J7 first.
 ### `usb`
 A computer must enumerate the board within 10 s. The report says how far it
 got, which tells a missing cable from a bad D+ or D− joint.
+
+## Benchmarks
+
+`--bench cpu memory` or `--all-bench` adds SparkCore's benchmarks; they run only
+after every test passed. This board has `cpu` (SparkMark), `memory` (SRAM1/2,
+SRAM4 and flash, with and without the ICACHE), `crypto` (SHA-256 in the HASH
+unit against software), `math` and `irq` (FMAC's unused interrupt line).

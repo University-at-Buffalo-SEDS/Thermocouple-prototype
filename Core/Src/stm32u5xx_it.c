@@ -51,7 +51,15 @@
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
+/* The application replaces this (App/Src/app.c): a double ECC error in flash,
+ * a word torn by a power loss, is an NMI that it clears and counts for
+ * LaunchCore's guarded reads. Elsewhere (hardware test) an NMI stops here. */
+__attribute__((weak)) void board_nmi(void)
+{
+  while (1)
+  {
+  }
+}
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
@@ -69,12 +77,10 @@ extern PCD_HandleTypeDef hpcd_USB_DRD_FS;
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-
+  board_nmi();
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
-   while (1)
-  {
-  }
+  /* board_nmi() returns once it has cleared a flash ECC error. */
   /* USER CODE END NonMaskableInt_IRQn 1 */
 }
 

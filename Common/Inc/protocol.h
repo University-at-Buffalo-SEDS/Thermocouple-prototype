@@ -31,6 +31,15 @@ enum { /* STATUS flags */
     STATUS_USB_OPEN = 1u << 4, STATUS_SWD_ATTACHED = 1u << 5, STATUS_CRASH = 1u << 6, STATUS_WATCHDOG = 1u << 7,
     STATUS_CONFIG_STORED = 1u << 8, STATUS_STORAGE_OK = 1u << 9, STATUS_USB_STARTED = 1u << 10,
     STATUS_CONFIRMED = 1u << 11, STATUS_SIGNING = 1u << 12,
+    /* Thermal protection (LaunchCore docs/thermal.md): the chip is at or above
+     * the hot threshold; this start follows a thermal power-down; the
+     * bootloader slowed down for heat on this start; the chip is at the
+     * critical temperature and the board is about to power down. */
+    STATUS_HOT = 1u << 13, STATUS_AFTER_THERMAL_SHUTDOWN = 1u << 14, STATUS_BOOT_SLOWED = 1u << 15,
+    STATUS_CRITICAL = 1u << 16,
+    /* Two bootloader copies (LaunchCore 4): a first stage started the
+     * bootloader; it is copy B (else A); it is on its trial start. */
+    STATUS_TWO_COPIES = 1u << 17, STATUS_COPY_B = 1u << 18, STATUS_COPY_TRIAL = 1u << 19,
 };
 
 typedef struct {
@@ -38,10 +47,12 @@ typedef struct {
     uint8_t slot, boot_attempts, adc_id, adc_revision, adc_error, mx_errors;
     float mcu_temp_c, vdd;
     uint32_t adc_frames, adc_crc_errors, adc_inits, samples;
-    uint32_t uid[3]; /* at 56 */
+    uint32_t uid[3];          /* at 56 */
+    uint32_t slot_version[2]; /* at 68; PROTO_NO_VERSION: nothing that starts */
 } proto_status_t;
 
-#define PROTO_STATUS_SIZE 68u
+#define PROTO_NO_VERSION 0xFFFFFFFFu
+#define PROTO_STATUS_SIZE 76u
 #define PROTO_SAMPLE_SIZE 48u
 #define PROTO_MAX_BODY 600u
 

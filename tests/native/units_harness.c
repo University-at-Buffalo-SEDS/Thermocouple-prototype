@@ -1,6 +1,5 @@
 /* Small pure functions; exits with the failing line. */
 #include "boot_confirm.h"
-#include "hwt_pure.h"
 #include "sensor_math.h"
 
 #include <math.h>
@@ -72,24 +71,4 @@ static int confirm(void)
     return 0;
 }
 
-static int hwtest(void)
-{
-    uint8_t r[3] = {HWT_PASS, HWT_PASS, HWT_PASS};
-    CHECK(strcmp(hwt_verdict(r, 3), "PASS") == 0);
-    r[1] = HWT_SKIP;
-    CHECK(strcmp(hwt_verdict(r, 3), "INCOMPLETE") == 0);
-    r[2] = HWT_HUNG;
-    CHECK(strcmp(hwt_verdict(r, 3), "FAIL") == 0);
-    CHECK(strcmp(hwt_verdict(r, 0), "INCOMPLETE") == 0);
-    /* A stuck address line: two addresses share a cell, the patterns differ. */
-    for (unsigned bit = 2; bit < 18; ++bit)
-        for (uint32_t a = 0x20000000u; a < 0x20000000u + 4096u; a += 4u)
-            CHECK(hwt_pattern(a) != hwt_pattern(a ^ (1u << bit)));
-    hwt_fault_t f = {0};
-    hwt_fault_note(&f, 4u, 0xFFu, 0xFEu);
-    hwt_fault_note(&f, 8u, 0u, 0x80000000u);
-    CHECK(f.errors == 2u && f.first_addr == 4u && f.bad_bits == 0x80000001u);
-    return 0;
-}
-
-int main(void) { return thermocouples() || resistors() || confirm() || hwtest(); }
+int main(void) { return thermocouples() || resistors() || confirm(); }

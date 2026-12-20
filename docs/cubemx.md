@@ -9,7 +9,8 @@ Code*. Nothing else in the repository has to be edited by hand for that:
   the hardware test.
 - Our code is in `App/`, `Common/`, `Bootloader/` and `HwTest/`, which CubeMX
   never touches, and in a few USER CODE blocks of `Core/Src/main.c`, which it
-  keeps. If a block is ever lost: `python3 tools/apply_user_code.py`.
+  keeps, and in the NMI handler of `Core/Src/stm32u5xx_it.c` (flash ECC errors
+  for LaunchCore's two bootloader copies). If a block is ever lost: `python3 tools/apply_user_code.py`.
 - CubeMX also writes `STM32U535xx_FLASH.ld` and `_RAM.ld`. They are not used:
   the linker scripts come from `Bootloader/board_config.h`.
 

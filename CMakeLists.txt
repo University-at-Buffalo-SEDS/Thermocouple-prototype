@@ -10,7 +10,7 @@ cmake_minimum_required(VERSION 3.22)
 #   Thermocouple-Prototype.elf, -slotB.elf           application, one link per slot
 #   Thermocouple-Prototype.slot{A,B}.launchcore.img  images with header
 #   Thermocouple-Prototype.factory.bin               bootloader + slot A + metadata
-#   Thermocouple-Prototype.tcfw                      update package (both slots)
+#   Thermocouple-Prototype.seds                      update package (both slots, bootloader)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -28,7 +28,7 @@ include(cmake/own_linker_script.cmake)
 # ------------------------------------------------------------------ options
 option(ENABLE_BOARD_WATCHDOG "Start the independent watchdog (4 s)" ON)
 set(LAUNCHCORE_APP_VERSION "1.0.0" CACHE STRING "Application version (M.m.p)")
-set(TC_BOOTLOADER_VERSION "3" CACHE STRING "Bootloader version, shown by the UI")
+set(TC_BOOTLOADER_VERSION "3" CACHE STRING "Bootloader version; a board installs only a higher one than it has")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(_signing_default OFF)
 else()

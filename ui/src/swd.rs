@@ -2,6 +2,10 @@
 //! and direct memory reads that need no working firmware at all. The CPU keeps
 //! running the whole time.
 //!
+//! The control block has the SEGGER RTT layout, and the rings are found from
+//! its channel counts: the application has two channels each way, the
+//! SparkCore hardware test one (its text and keys are channel 0, as here).
+//!
 //! All ring logic works on [`Memory`], so it is tested against a plain array.
 use crate::link::Transport;
 use crate::proto::{Crash, reset_text, u32_at, version_text};
@@ -22,13 +26,41 @@ pub const SLOT_B_BASE: u32 = 0x0804_0000;
 pub const METADATA0_BASE: u32 = 0x0807_8000;
 pub const METADATA1_BASE: u32 = 0x0807_A000;
 
-const HOST_BEAT: u32 = 120;
-const BLOCK: usize = 124;
+/// Room for up to two channels each way and the host heartbeat after them.
+const BLOCK: usize = 24 + 24 * 4 + 4;
 const ID: &[u8; 10] = b"SEGGER RTT";
-const UP_LOG: usize = 24;
-const UP_LINK: usize = 48;
-const DOWN_KEYS: usize = 72;
-const DOWN_LINK: usize = 96;
+const MAX_CHANNELS: u32 = 2;
+
+#[derive(Clone, Copy)]
+enum Channel {
+    Up(u32),
+    Down(u32),
+}
+const UP_LOG: Channel = Channel::Up(0);
+const UP_LINK: Channel = Channel::Up(1);
+const DOWN_KEYS: Channel = Channel::Down(0);
+const DOWN_LINK: Channel = Channel::Down(1);
+
+fn counts(block: &[u8]) -> Option<(u32, u32)> {
+    let (up, down) = (u32_at(block, 16), u32_at(block, 20));
+    ((1..=MAX_CHANNELS).contains(&up) && (1..=MAX_CHANNELS).contains(&down)).then_some((up, down))
+}
+
+/// Offset of a channel's descriptor in the block, if the firmware has it.
+fn descriptor(block: &[u8], channel: Channel) -> Option<usize> {
+    let (up, down) = counts(block)?;
+    let at = match channel {
+        Channel::Up(n) if n < up => n,
+        Channel::Down(n) if n < down => up + n,
+        _ => return None,
+    };
+    Some(24 + 24 * at as usize)
+}
+
+fn host_beat(block: &[u8]) -> Option<u32> {
+    let (up, down) = counts(block)?;
+    Some(24 + 24 * (up + down))
+}
 
 pub trait Memory {
     fn read(&mut self, address: u32, out: &mut [u8]) -> Result<()>;
@@ -120,10 +152,11 @@ impl<M: Memory> Rings<M> {
         Ok(self.alive.then_some(b))
     }
 
-    fn heartbeat(&mut self) -> Result<()> {
+    fn heartbeat(&mut self, block: &[u8]) -> Result<()> {
+        let Some(at) = host_beat(block) else { return Ok(()) };
         if self.beat_at.is_none_or(|t| t.elapsed() > Duration::from_millis(300)) {
             self.beat = self.beat.wrapping_add(1);
-            self.mem.put_word(RAM_SWD_LINK + HOST_BEAT, self.beat)?;
+            self.mem.put_word(RAM_SWD_LINK + at, self.beat)?;
             self.beat_at = Some(Instant::now());
         }
         Ok(())
@@ -149,10 +182,10 @@ impl<M: Memory> Rings<M> {
         Ok(out)
     }
 
-    pub fn read_up(&mut self, at: usize) -> Result<Vec<u8>> {
+    fn read_up(&mut self, channel: Channel) -> Result<Vec<u8>> {
         let Some(block) = self.block()? else { return Ok(Vec::new()) };
-        self.heartbeat()?;
-        match Ring::parse(&block, at) {
+        self.heartbeat(&block)?;
+        match descriptor(&block, channel).and_then(|at| Ring::parse(&block, at)) {
             Some(ring) => self.take(&ring),
             None => Ok(Vec::new()),
         }
@@ -161,7 +194,9 @@ impl<M: Memory> Rings<M> {
     /// The last 4 KiB of log text, without disturbing anything.
     pub fn peek_log(&mut self) -> Result<String> {
         let Some(block) = self.block()? else { return Ok(String::new()) };
-        let Some(r) = Ring::parse(&block, UP_LOG) else { return Ok(String::new()) };
+        let Some(r) = descriptor(&block, UP_LOG).and_then(|at| Ring::parse(&block, at)) else {
+            return Ok(String::new());
+        };
         let mut all = vec![0u8; r.size as usize];
         self.mem.read(r.buffer, &mut all)?;
         all.rotate_left(r.wr as usize);
@@ -169,12 +204,15 @@ impl<M: Memory> Rings<M> {
         Ok(String::from_utf8_lossy(&all).into_owned())
     }
 
-    pub fn write_down(&mut self, at: usize, data: &[u8]) -> Result<()> {
+    fn write_down(&mut self, channel: Channel, data: &[u8]) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut left = data;
         while !left.is_empty() {
-            self.heartbeat()?;
-            let room = self.block()?.and_then(|b| Ring::parse(&b, at)).map(|r| {
+            let block = self.block()?;
+            if let Some(b) = &block {
+                self.heartbeat(b)?;
+            }
+            let room = block.and_then(|b| descriptor(&b, channel).and_then(|at| Ring::parse(&b, at))).map(|r| {
                 let used = (r.wr + r.size - r.rd) % r.size;
                 (r.size - 1 - used, r)
             });
@@ -390,21 +428,33 @@ pub mod tests {
         }
     }
 
+    const HOST_BEAT: u32 = 120;
+
+    fn at(channel: Channel, up: u32) -> u32 {
+        24 + 24 * match channel {
+            Channel::Up(n) => n,
+            Channel::Down(n) => up + n,
+        }
+    }
+
+    /// Common/Src/swd_link.c: two channels each way.
     fn board() -> Rings<Ram> {
         let mut r = Rings::new(Ram(vec![0; 0x4000]));
         let base = RAM_SWD_LINK + 128;
-        for (at, buffer, size) in
+        for (ch, buffer, size) in
             [(UP_LOG, base, 4096), (UP_LINK, base + 4096, 4096), (DOWN_KEYS, base + 9216, 16), (DOWN_LINK, base + 8192, 1024)]
         {
-            r.mem.put_word(RAM_SWD_LINK + at as u32 + 4, buffer).unwrap();
-            r.mem.put_word(RAM_SWD_LINK + at as u32 + 8, size).unwrap();
+            r.mem.put_word(RAM_SWD_LINK + at(ch, 2) + 4, buffer).unwrap();
+            r.mem.put_word(RAM_SWD_LINK + at(ch, 2) + 8, size).unwrap();
         }
+        r.mem.put_word(RAM_SWD_LINK + 16, 2).unwrap();
+        r.mem.put_word(RAM_SWD_LINK + 20, 2).unwrap();
         r.mem.write(RAM_SWD_LINK, ID).unwrap();
         r
     }
 
-    fn firmware_writes(r: &mut Rings<Ram>, at: usize, data: &[u8]) {
-        let d = RAM_SWD_LINK + at as u32;
+    fn firmware_writes(r: &mut Rings<Ram>, ch: Channel, data: &[u8]) {
+        let d = RAM_SWD_LINK + at(ch, 2);
         let (buffer, size, mut wr) = (r.mem.word(d + 4).unwrap(), r.mem.word(d + 8).unwrap(), r.mem.word(d + 12).unwrap());
         for b in data {
             r.mem.write(buffer + wr, &[*b]).unwrap();
@@ -427,7 +477,7 @@ pub mod tests {
     #[test]
     fn writes_across_the_end_of_the_ring() {
         let mut r = board();
-        let d = RAM_SWD_LINK + DOWN_LINK as u32;
+        let d = RAM_SWD_LINK + at(DOWN_LINK, 2);
         for v in [1000u32, 10] {
             r.mem.put_word(d + 12, v).unwrap();
             r.mem.put_word(d + 16, v).unwrap();
@@ -462,5 +512,27 @@ pub mod tests {
         firmware_writes(&mut r, UP_LOG, b"boot ok\r\n");
         r.read_up(UP_LOG).unwrap();
         assert_eq!(r.peek_log().unwrap(), "boot ok\r\n");
+    }
+
+    /// SparkCore's hardware test: one channel each way, the heartbeat at 72.
+    #[test]
+    fn reads_the_sparkcore_test_image() {
+        let mut r = Rings::new(Ram(vec![0; 0x4000]));
+        let base = RAM_SWD_LINK + 80;
+        r.mem.put_word(RAM_SWD_LINK + 16, 1).unwrap();
+        r.mem.put_word(RAM_SWD_LINK + 20, 1).unwrap();
+        for (d, buffer, size) in [(24u32, base, 4096u32), (48, base + 4096, 1024)] {
+            r.mem.put_word(RAM_SWD_LINK + d + 4, buffer).unwrap();
+            r.mem.put_word(RAM_SWD_LINK + d + 8, size).unwrap();
+        }
+        r.mem.write(RAM_SWD_LINK, ID).unwrap();
+        r.mem.write(base, b"HWTEST START").unwrap();
+        r.mem.put_word(RAM_SWD_LINK + 24 + 12, 12).unwrap();
+        assert_eq!(r.read_up(UP_LOG).unwrap(), b"HWTEST START");
+        assert!(r.read_up(UP_LINK).unwrap().is_empty(), "no second channel");
+        assert_ne!(r.mem.word(RAM_SWD_LINK + 72).unwrap(), 0, "heartbeat after one channel each way");
+        r.write_down(DOWN_KEYS, b"r").unwrap();
+        assert_eq!(r.mem.0[(base + 4096 - 0x2000_0000) as usize], b'r');
+        assert_eq!(r.mem.word(RAM_SWD_LINK + 48 + 12).unwrap(), 1);
     }
 }

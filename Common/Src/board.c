@@ -121,9 +121,12 @@ void board_watchdog_start(void)
     s_watchdog = true;
 }
 
+/* Always: the first stage starts the watchdog (about 32 s) for a new
+ * bootloader's trial start, whether or not this firmware started it. A
+ * refresh of a watchdog that is not running does nothing. */
 void board_watchdog_feed(void)
 {
-    if (s_watchdog) IWDG->KR = 0xAAAAu;
+    IWDG->KR = 0xAAAAu;
 }
 
 bool board_watchdog_running(void)

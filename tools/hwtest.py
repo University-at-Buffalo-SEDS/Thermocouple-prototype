@@ -1,20 +1,22 @@
-"""Hardware test firmware (HwTest/, docs/hardware-tests.md): the list of tests
-behind `./build.py hwtest`, and the reader that takes its report out of RAM
-over SWD and turns it into an exit code."""
+"""Hardware test firmware (HwTest/, docs/hardware-tests.md) on SEDS SparkCore:
+the tests and benchmarks of HwTest/board.json behind `./build.py hwtest`, and
+the command line of SparkCore's host tool that resets the board and shows its
+report over SWD."""
 
 from __future__ import annotations
 
-import re
-import struct
-import time
+import json
+import sys
 from dataclasses import dataclass
-from typing import Callable, Iterable, Optional
+from pathlib import Path
+from typing import Iterable
 
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = ROOT / "HwTest" / "board.json"
 PROJECT = "TC-HwTest"
 BUILD_DIR = "HwTest"
-START = "HWTEST START"
-RESULT_RE = re.compile(r"HWTEST RESULT: (PASS|FAIL|INCOMPLETE)\b")
-EXIT_CODES = {"PASS": 0, "FAIL": 1, "INCOMPLETE": 3}
+# SparkCore's host tool: 0 PASS, 1 FAIL, 3 INCOMPLETE, 4 no verdict.
+EXIT_TEXT = {0: "PASS", 1: "FAIL", 3: "INCOMPLETE"}
 
 
 @dataclass(frozen=True)
@@ -22,32 +24,40 @@ class HwTest:
     name: str
     help: str
     needs: str = ""  # external set-up; such tests are not part of --all
+    only_by_name: bool = False
 
 
-# Same names and order as TC_HWTEST_NAMES in HwTest/CMakeLists.txt and
-# s_tests[] in HwTest/Src/main.c (tests/test_tools.py).
-TESTS = (
-    HwTest("mcu", "MCU: ID, 8 MHz crystal, 48 MHz clock, option bytes, all RAM, SHA-256 unit, 3V3, temperature."),
-    HwTest("lse", "32.768 kHz oscillator Y1: runs, and agrees with the 8 MHz crystal."),
-    HwTest("adc", "ADS122S14: SPI with CRC, registers, offset and noise with shorted inputs, die temperature."),
-    HwTest("supply", "3V3 and 3V3A rails, measured by the MCU and the ADC."),
-    HwTest("input", "Sensor terminals: bias resistors, RN1, every ADC input pin. With or without a sensor. "
-                    "Then prints the terminal voltage."),
-    HwTest("cj", "Cold-junction RTD R6: connected, and whether it has been given a return path."),
-    HwTest("can", "CAN transceiver U1: 200 short pulses echoed. A bus may be connected."),
-    HwTest("gpio", "J7 GPIOs: shorts to GND, to 3V3 and to each other. Nothing may be plugged into J7."),
-    HwTest("usb", "USB-C: a computer enumerates the board.",
-           "a USB data cable to a computer, and no battery: VBUS and VBAT are one net"),
-)
+@dataclass(frozen=True)
+class Bench:
+    name: str
+    help: str
+
+
+def _manifest() -> dict:
+    return json.loads(MANIFEST.read_text(encoding="utf-8"))
+
+
+TESTS = tuple(HwTest(t["name"], t["help"], t.get("needs", ""), bool(t.get("only_by_name")))
+              for t in _manifest()["tests"])
 NAMES = tuple(test.name for test in TESTS)
+BENCHES = tuple(Bench(b["name"], b["help"]) for b in _manifest().get("benchmarks", []))
+BENCH_NAMES = tuple(b.name for b in BENCHES)
 
 
 def select(wanted: Iterable[str], everything: bool) -> list[str]:
-    """Chosen tests in firmware order. --all adds every test that needs no wiring."""
+    """Chosen tests in manifest order. --all adds every test that needs no wiring."""
     chosen = set(wanted)
     if everything:
-        chosen |= {test.name for test in TESTS if not test.needs}
+        chosen |= {test.name for test in TESTS if not test.needs and not test.only_by_name}
     return [name for name in NAMES if name in chosen]
+
+
+def select_benches(wanted: Iterable[str], everything: bool) -> list[str]:
+    chosen = set(wanted)
+    unknown = chosen - set(BENCH_NAMES)
+    if unknown:
+        raise ValueError(f"unknown benchmark {', '.join(sorted(unknown))}; there are: {', '.join(BENCH_NAMES)}")
+    return [name for name in BENCH_NAMES if everything or name in chosen]
 
 
 def needs(names: Iterable[str]) -> list[str]:
@@ -55,60 +65,26 @@ def needs(names: Iterable[str]) -> list[str]:
     return [f"{test.name}: {test.needs}" for test in TESTS if test.name in chosen and test.needs]
 
 
-def timeout_for(names: Iterable[str]) -> float:
-    """Generous: a hung test costs 4 s until the watchdog moves on."""
-    return 20.0 + sum(20.0 if name == "usb" else 8.0 for name in names)
+def sparkcore_dir(build_dir: Path) -> Path:
+    """Where HwTest/CMakeLists.txt found SparkCore (pinned, or --sparkcore)."""
+    marker = build_dir / "sparkcore_dir.txt"
+    if not marker.is_file():
+        raise FileNotFoundError(f"{marker} is missing: build the hardware test first")
+    return Path(marker.read_text(encoding="utf-8").strip())
 
 
-# ---- the log ring (Common/Inc/swd_link.h): SEGGER RTT layout, up channel 0
-LINK_HEADER = 128
-LOG_SIZE = 4096
-READ_SIZE = LINK_HEADER + LOG_SIZE
-
-
-class LogReader:
-    """New log text from successive snapshots of the ring. Only reads memory:
-    the firmware then keeps the newest 4 KiB by itself."""
-
-    def __init__(self) -> None:
-        self.seen = 0  # bytes already returned
-
-    def feed(self, snapshot: bytes) -> str:
-        if len(snapshot) < READ_SIZE or snapshot[:10] != b"SEGGER RTT":
-            return ""  # not set up yet
-        total, = struct.unpack_from("<I", snapshot, 124)
-        if total < self.seen:
-            self.seen = 0  # the board restarted
-        new = total - self.seen
-        text = ""
-        if new >= LOG_SIZE:
-            text = "\n... (text lost) ...\n"
-            new = LOG_SIZE - 1
-        at = total % LOG_SIZE
-        ring = snapshot[LINK_HEADER:READ_SIZE]
-        newest_last = ring[at:] + ring[:at]
-        self.seen = total
-        return text + newest_last[LOG_SIZE - new:].decode("ascii", "replace")
-
-
-def monitor(read: Callable[[], bytes], timeout: float, follow: bool = False, echo: Callable[[str], None] = print,
-            clock: Callable[[], float] = time.monotonic) -> Optional[str]:
-    """Echoes the report. Returns the verdict, or None when it never came.
-    Only a result after the start banner counts."""
-    log = LogReader()
-    started, verdict, pending = False, None, ""
-    deadline = clock() + timeout
-    while (follow and verdict is not None) or clock() < deadline:
-        pending += log.feed(read())
-        *lines, pending = pending.split("\n")
-        for line in (raw.rstrip("\r") for raw in lines):
-            started = started or START in line
-            if not started:
-                continue
-            echo(line)
-            match = RESULT_RE.search(line)
-            if match and verdict is None:
-                verdict = match.group(1)
-                if not follow:
-                    return verdict
-    return verdict
+def host_command(spark: Path, names: list[str], benches: list[str], plain: bool, follow: bool,
+                 connect: str = "", runs: Path = ROOT / "build" / BUILD_DIR / "runs") -> list[str]:
+    """SparkCore's `run`: resets the board through OpenOCD, shows the live
+    view (or plain text) and saves the run as text and JSON."""
+    cmd = [sys.executable, str(spark / "tools" / "sparkcore.py"), "run", "--board", str(MANIFEST.parent),
+           *names, "--runs", str(runs)]
+    if benches:
+        cmd += ["--bench", *benches]
+    if plain:
+        cmd.append("--plain")
+    if follow:
+        cmd.append("--follow")
+    if connect:
+        cmd += ["--connect", connect]
+    return cmd

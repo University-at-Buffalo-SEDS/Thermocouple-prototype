@@ -13,12 +13,14 @@ for its passphrase once per build. --sign / --no-sign override this.
 Examples
   ./build.py hwtest --all --run          # test a new board before anything else
   ./build.py hwtest --adc --input --run  # ... or one part at a time (hwtest -h lists them)
+  ./build.py hwtest --full --run         # ... or everything, with the wiring it needs
   ./build.py flash                       # build, then bootloader + application over SWD
   ./build.py flash --dry-run             # print the commands, touch nothing
   ./build.py ui                          # the desktop UI
   ./build.py ui -- -t swd monitor        # its command line
   ./build.py ota --swd                   # update through the running firmware, over SWD
   ./build.py ota --port /dev/cu.usbmodem1201
+  ./build.py ota --swd --bootloader-version 4   # a newer bootloader goes along by itself
   ./build.py build --release --app-version 1.2.0
   ./build.py test
   ./build.py clean
@@ -51,9 +53,10 @@ from lc_formats import FormatError, parse_image_header  # noqa: E402
 PROJECT = "Thermocouple-Prototype"
 BOOTLOADER_BIN = f"{PROJECT}Bootloader.bin"
 FACTORY = f"{PROJECT}.factory.bin"
+BOOTLOADER_HEX = f"{PROJECT}.bootloader.hex"  # first stage and both copies, for SWD
 SLOT_IMAGES = {slot: f"{PROJECT}.slot{slot}.launchcore.img" for slot in "AB"}
-PACKAGE = f"{PROJECT}.tcfw"
-ARTIFACTS = (BOOTLOADER_BIN, *SLOT_IMAGES.values(), FACTORY, PACKAGE)
+PACKAGE = f"{PROJECT}.seds"
+ARTIFACTS = (BOOTLOADER_BIN, *SLOT_IMAGES.values(), FACTORY, BOOTLOADER_HEX, PACKAGE)
 CUBECLT_GCC_GLOB = "/opt/ST/STM32CubeCLT_*/GNU-tools-for-STM32/bin"
 UI_DIR = REPO_ROOT / "ui"
 
@@ -95,10 +98,16 @@ def run(ui: UI, cmd: list, cwd: Optional[Path] = None, env: Optional[dict] = Non
 class Layout:
     """Literals of Bootloader/board_config.h."""
     flash_base: int
+    first_stage_size: int
     slot_a: int
+    slot_a_size: int
     slot_b: int
+    copy_a: int
+    copy_b: int
+    copy_size: int
     metadata0: int
     metadata1: int
+    metadata_size: int
     persist: int
     persist_size: int
     swd_link: int
@@ -113,9 +122,12 @@ def load_layout(path: Path = REPO_ROOT / "Bootloader" / "board_config.h") -> Lay
             raise FriendlyError(f"{path.name} must define {name} exactly once, as a number")
         return int(found[0], 0)
 
-    return Layout(macro("LAUNCHCORE_INTERNAL_FLASH_BASE"), macro("BOARD_SLOT_A_BASE"), macro("BOARD_SLOT_B_BASE"),
-                  macro("BOARD_METADATA0_BASE"), macro("BOARD_METADATA1_BASE"), macro("BOARD_PERSIST_BASE"),
-                  macro("BOARD_PERSIST_SIZE"), macro("BOARD_RAM_SWD_LINK"))
+    return Layout(macro("LAUNCHCORE_INTERNAL_FLASH_BASE"), macro("LAUNCHCORE_BOOTLOADER_SIZE"),
+                  macro("BOARD_SLOT_A_BASE"), macro("BOARD_SLOT_A_SIZE"), macro("BOARD_SLOT_B_BASE"),
+                  macro("BOARD_BOOTLOADER_COPY_A_BASE"), macro("BOARD_BOOTLOADER_COPY_B_BASE"),
+                  macro("BOARD_BOOTLOADER_COPY_SIZE"), macro("BOARD_METADATA0_BASE"), macro("BOARD_METADATA1_BASE"),
+                  macro("LAUNCHCORE_FLASH_ERASE_SIZE"), macro("BOARD_PERSIST_BASE"), macro("BOARD_PERSIST_SIZE"),
+                  macro("BOARD_RAM_SWD_LINK"))
 
 
 # ---------------------------------------------------------------------- build
@@ -130,6 +142,7 @@ class BuildOptions:
     public_keys: list = field(default_factory=list)
     watchdog: bool = True
     test_crash_after_ms: int = 0
+    launchcore: Optional[Path] = None  # None: the pinned release
     generator: str = "Ninja"
     toolchain: Optional[Path] = None
 
@@ -144,6 +157,15 @@ class BuildOptions:
 
 def toolchain_file(given: Optional[Path]) -> Path:
     return given or REPO_ROOT / "cmake" / "gcc-arm-none-eabi.cmake"
+
+
+def launchcore_choice(text: str) -> Optional[Path]:
+    if text == "pinned":
+        return None
+    path = Path(text).expanduser().resolve()
+    if not (path / "cmake" / "launchcore_stm32.cmake").is_file():
+        raise argparse.ArgumentTypeError(f"{path} is not a LaunchCore checkout")
+    return path
 
 
 def options_from_args(args: argparse.Namespace) -> BuildOptions:
@@ -172,7 +194,8 @@ def options_from_args(args: argparse.Namespace) -> BuildOptions:
         bootloader_version=args.bootloader_version, sign=args.sign,
         signing_key=file_of("--signing-key", args.signing_key),
         public_keys=[file_of("--public-key", path) for path in args.public_key or []],
-        watchdog=not args.no_watchdog, test_crash_after_ms=crash, generator=args.generator,
+        watchdog=not args.no_watchdog, test_crash_after_ms=crash,
+        launchcore=args.launchcore, generator=args.generator,
         toolchain=file_of("--toolchain", args.toolchain))
 
 
@@ -185,11 +208,11 @@ def configure_command(o: BuildOptions) -> list[str]:
            f"-DTC_SIGNING_KEY_FILE={o.signing_key or ''}",
            f"-DTC_SIGNING_PUBLIC_KEYS={';'.join(map(str, o.public_keys))}",
            f"-DTC_TEST_CRASH_AFTER_MS={o.test_crash_after_ms}",
+           f"-DFETCHCONTENT_SOURCE_DIR_SEDSLAUNCHCORE={o.launchcore or ''}",
            f"-DPython3_EXECUTABLE={sys.executable}"]
-    if o.app_version is not None:
-        cmd.append(f"-DLAUNCHCORE_APP_VERSION={o.app_version}")
-    if o.bootloader_version is not None:
-        cmd.append(f"-DTC_BOOTLOADER_VERSION={o.bootloader_version}")
+    # Without a value: back to the default in CMakeLists.txt, not the last build's.
+    for name, value in (("LAUNCHCORE_APP_VERSION", o.app_version), ("TC_BOOTLOADER_VERSION", o.bootloader_version)):
+        cmd.append(f"-U{name}" if value is None else f"-D{name}={value}")
     return cmd
 
 
@@ -207,6 +230,8 @@ def toolchain_env() -> dict:
 
 def do_build(ui: UI, o: BuildOptions) -> Path:
     env = toolchain_env()
+    if o.launchcore:
+        ui.say("warn", f"LaunchCore from {o.launchcore}, not the pinned release")
     run(ui, configure_command(o), env=env)
     run(ui, ["cmake", "--build", o.build_dir, "--parallel"], env=env)
     summarize(ui, o.build_dir)
@@ -254,17 +279,28 @@ def check_chip(cli: str, connect: str) -> None:
 
 
 def flash_files(stage: str, erase_persist: bool, build_dir: Path, layout: Layout, tmp: Path) -> list[tuple[Path, int]]:
-    """What to write where. 'app' is the factory image without the bootloader:
-    slot A and both boot records, so the board starts slot A."""
+    """What to write where, all cut from the factory image. 'bootloader' is the
+    first stage and both bootloader copies (marked CONFIRMED); 'app' is slot A
+    and both boot records, so the board starts slot A; 'all' is everything."""
     files: list[tuple[Path, int]] = []
-    if stage == "bootloader":
-        files.append((require_artifact(build_dir, BOOTLOADER_BIN), layout.flash_base))
-    elif stage == "all":
+    if stage == "all":
         files.append((require_artifact(build_dir, FACTORY), layout.flash_base))
     else:
-        part = tmp / "slot-a-and-boot-records.bin"
-        part.write_bytes(require_artifact(build_dir, FACTORY).read_bytes()[layout.slot_a - layout.flash_base:])
-        files.append((part, layout.slot_a))
+        factory = require_artifact(build_dir, FACTORY).read_bytes()
+        parts = {
+            "bootloader": (("first-stage", layout.flash_base, layout.first_stage_size),
+                           ("bootloader-copy-a", layout.copy_a, layout.copy_size),
+                           ("bootloader-copy-b", layout.copy_b, layout.copy_size)),
+            "app": (("slot-a", layout.slot_a, layout.slot_a_size),
+                    ("boot-records", layout.metadata0, layout.metadata1 + layout.metadata_size - layout.metadata0)),
+        }[stage]
+        for name, base, size in parts:
+            at = base - layout.flash_base
+            if at + size > len(factory):
+                raise FriendlyError(f"{FACTORY} ends before {name} (0x{base:08X}); build again")
+            part = tmp / f"{name}.bin"
+            part.write_bytes(factory[at:at + size])
+            files.append((part, base))
     if erase_persist:
         blank = tmp / "blank-settings.bin"
         blank.write_bytes(b"\xff" * layout.persist_size)
@@ -293,49 +329,55 @@ def do_flash(ui: UI, args: argparse.Namespace) -> int:
 # --------------------------------------------------------------- hardware test
 
 def do_hwtest(ui: UI, args: argparse.Namespace) -> int:
-    names = hwtest.select([name for name in hwtest.NAMES if getattr(args, f"hwtest_{name}")], args.all)
+    names = hwtest.select([name for name in hwtest.NAMES if args.full or getattr(args, f"hwtest_{name}")], args.all)
     if not names:
-        raise FriendlyError("Choose tests: --all, or any of " + " ".join(f"--{name}" for name in hwtest.NAMES))
+        raise FriendlyError("Choose what to test, e.g. ./build.py hwtest --adc --input, or --all. "
+                            "./build.py hwtest -h lists the tests.")
+    try:
+        benches = hwtest.select_benches(args.bench or [], args.all_bench)
+    except ValueError as error:
+        raise FriendlyError(str(error)) from None
     build_dir = REPO_ROOT / "build" / hwtest.BUILD_DIR
     toolchain = Path(args.toolchain).expanduser().resolve() if args.toolchain else None
     env = toolchain_env()
-    run(ui, ["cmake", "-S", REPO_ROOT / "HwTest", "-B", build_dir, "-G", args.generator,
-             f"-DCMAKE_TOOLCHAIN_FILE={toolchain_file(toolchain)}", "-DCMAKE_BUILD_TYPE=Release",
-             f"-DTC_HWTEST={';'.join(names)}"], env=env)
+    configure = ["cmake", "-S", REPO_ROOT / "HwTest", "-B", build_dir, "-G", args.generator,
+                 f"-DCMAKE_TOOLCHAIN_FILE={toolchain_file(toolchain)}", "-DCMAKE_BUILD_TYPE=Release",
+                 f"-DTC_HWTEST={';'.join(names)}", f"-DTC_BENCH={';'.join(benches)}"]
+    if args.sparkcore:
+        configure.append(f"-DFETCHCONTENT_SOURCE_DIR_SEDSSPARKCORE={Path(args.sparkcore).expanduser().resolve()}")
+    run(ui, configure, env=env)
     run(ui, ["cmake", "--build", build_dir, "--parallel"], env=env)
     image = require_artifact(build_dir, f"{hwtest.PROJECT}.bin")
     for need in hwtest.needs(names):
         ui.say("warn", f"needs {need}")
+    with_benches = f", benchmarks: {' '.join(benches)}" if benches else ""
     if not args.run and not args.dry_run:
-        ui.say("ok", f"Built {image.relative_to(REPO_ROOT)} with: {' '.join(names)}. Add --run to flash and run it.")
+        ui.say("ok", f"Built {image.relative_to(REPO_ROOT)} with: {' '.join(names)}{with_benches}. "
+                     "Add --run to flash and run it.")
         return 0
     layout = load_layout()
     cli = require_cli(args)
     cmd = stlink.write_command(cli, args.stm32prog_connect, [(image, layout.flash_base)])
+    plain = args.no_tui or not sys.stdout.isatty()
+    connect = "" if args.stm32prog_connect == stlink.DEFAULT_CONNECT else args.stm32prog_connect
+    host = hwtest.host_command(hwtest.sparkcore_dir(build_dir), names, benches, plain, args.follow, connect)
     if args.dry_run:
         print(" ".join(shlex.quote(str(c)) for c in cmd))
+        print(" ".join(shlex.quote(str(c)) for c in host))
         return 0
     check_chip(cli, args.stm32prog_connect)
-    ui.say("info", "This replaces the bootloader and the start of slot A; ./build.py flash puts them back. Settings stay.")
+    ui.say("info", "This replaces the first stage and the start of slot A; a full ./build.py flash puts them back. "
+                   "Settings stay.")
     run(ui, cmd)
-    with tempfile.TemporaryDirectory(prefix="tc-hwtest-") as tmp:
-        verdict = hwtest.monitor(lambda: read_memory(cli, layout.swd_link, hwtest.READ_SIZE, Path(tmp) / "log.bin"),
-                                 hwtest.timeout_for(names), args.follow)
+    code = subprocess.run(host, stdin=None if sys.stdin.isatty() else subprocess.DEVNULL).returncode
+    verdict = hwtest.EXIT_TEXT.get(code)
     if verdict is None:
-        ui.say("err", "No result. The firmware did not start, or SWD was lost: check the board's power.")
+        ui.say("err", "No result. The firmware did not start, or SWD was lost: check the board's power. "
+                      "SparkCore's host tool needs OpenOCD (brew install open-ocd).")
         return 1
     ui.say({"PASS": "ok", "FAIL": "err"}.get(verdict, "warn"), f"Hardware test: {verdict}")
-    ui.say("info", "Next: ./build.py flash")
-    return hwtest.EXIT_CODES[verdict]
-
-
-def read_memory(cli: str, address: int, size: int, path: Path) -> bytes:
-    path.unlink(missing_ok=True)
-    result = subprocess.run(stlink.read_command(cli, address, size, path), capture_output=True, text=True)
-    if result.returncode or not path.is_file():
-        time.sleep(0.3)  # the chip is restarting, or the probe is busy
-        return b""
-    return path.read_bytes()
+    ui.say("info", f"The run is saved in {(build_dir / 'runs').relative_to(REPO_ROOT)}. Next: ./build.py flash")
+    return code
 
 
 # ---------------------------------------------------------------- host client
@@ -359,7 +401,8 @@ def do_ota(ui: UI, args: argparse.Namespace) -> int:
         build_dir = options.build_dir if args.no_build else do_build(ui, options)
         package = require_artifact(build_dir, PACKAGE)
     target = "swd" if args.swd else f"usb:{args.port}" if args.port else "auto"
-    run(ui, cargo_command("run", "--release", "--quiet") + ["--", "-t", target, "ota", str(package)])
+    run(ui, cargo_command("run", "--release", "--quiet") + ["--", "-t", target, "ota", str(package)] +
+        ([f"--{args.part}"] if args.part else []))
     return 0
 
 
@@ -422,6 +465,8 @@ def make_parser() -> argparse.ArgumentParser:
                              help="bootloader that runs unsigned images: bench only (default for --debug)")
         sp.add_argument("--signing-key", metavar="FILE", help=".lckey that signs (default: the SEDS team key)")
         sp.add_argument("--public-key", metavar="FILE", action="append", help=".pub the bootloader trusts; repeatable")
+        sp.add_argument("--launchcore", type=launchcore_choice, metavar="DIR",
+                        help="build with this LaunchCore checkout instead of the pinned release ('pinned', the default)")
         sp.add_argument("--no-watchdog", action="store_true", help="leave the 4 s watchdog off (debugging)")
         sp.add_argument("--test-crash-after-ms", type=int, default=0, metavar="MS",
                         help="rollback test: an image that crashes after MS (1000..4999)")
@@ -447,15 +492,32 @@ def make_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=do_flash)
 
     sp = commands.add_parser("hwtest", help="test the board itself, before the main firmware",
-                             description="Builds test firmware with the chosen tests. With --run it is flashed over SWD "
-                                         "and its report printed; no USB or serial port is needed. "
-                                         "Exit code: 0 pass, 1 fail or no answer, 3 incomplete.")
-    sp.add_argument("--all", action="store_true", help="every test that needs no extra connection")
+                             formatter_class=argparse.RawDescriptionHelpFormatter,
+                             description="Builds test firmware (SEDS SparkCore) with the chosen tests. With --run it "
+                                         "is flashed over\nSWD and SparkCore's live view shows every test and step; "
+                                         "no USB or serial port\nis needed. Details: docs/hardware-tests.md.",
+                             epilog="Exit code with --run: 0 pass, 1 fail or no answer, 3 incomplete (a test was skipped).\n\n"
+                                    "  ./build.py hwtest --adc --input --run\n"
+                                    "  ./build.py hwtest --all --run\n"
+                                    "  ./build.py hwtest --full --run        (everything; needs the wiring)")
+    which = sp.add_argument_group("tests")
+    which.add_argument("--all", action="store_true",
+                       help="every test that needs no wiring: " + ", ".join(hwtest.select([], True)))
+    which.add_argument("--full", action="store_true",
+                       help="every test, also those that need wiring: "
+                            + "; ".join(f"{t.name}: {t.needs}" for t in hwtest.TESTS if t.needs))
     for test in hwtest.TESTS:
-        sp.add_argument(f"--{test.name}", dest=f"hwtest_{test.name}", action="store_true",
-                        help=test.help + (f" Needs {test.needs}." if test.needs else ""))
+        which.add_argument(f"--{test.name}", dest=f"hwtest_{test.name}", action="store_true",
+                           help=test.help + (f" Needs {test.needs}." if test.needs else ""))
+    bench = sp.add_argument_group("benchmarks (run only when every test passed)")
+    bench.add_argument("--bench", nargs="+", metavar="NAME",
+                       help="; ".join(f"{b.name}: {b.help}" for b in hwtest.BENCHES))
+    bench.add_argument("--all-bench", action="store_true", help="every benchmark")
     sp.add_argument("--run", action="store_true", help="flash it and show the report")
-    sp.add_argument("--follow", action="store_true", help="keep printing after the result (Ctrl-C ends)")
+    sp.add_argument("--sparkcore", metavar="DIR", help="use this SparkCore checkout instead of the pinned release")
+    sp.add_argument("--no-tui", action="store_true",
+                    help="print the report as plain text and exit after the result; automatic without a terminal")
+    sp.add_argument("--follow", action="store_true", help="plain text: keep printing after the result (Ctrl-C ends)")
     probe_flags(sp)
     sp.set_defaults(func=do_hwtest)
 
@@ -469,10 +531,18 @@ def make_parser() -> argparse.ArgumentParser:
     way.add_argument("--port", help="USB port (default: found automatically, else the ST-Link)")
     way.add_argument("--swd", action="store_true", help="through the ST-Link")
     sp.add_argument("--no-build", action="store_true")
-    sp.add_argument("--package", metavar="FILE", help="send this .tcfw instead of building")
+    sp.add_argument("--package", metavar="FILE", help="send this .seds instead of building")
+    # Without one of these the board gets what it needs: the bootloader only if it is newer.
+    part = sp.add_mutually_exclusive_group()
+    part.add_argument("--application", dest="part", action="store_const", const="application",
+                      help="install only the application")
+    part.add_argument("--bootloader", dest="part", action="store_const", const="bootloader",
+                      help="install only the bootloader; it must be newer (--bootloader-version)")
+    part.add_argument("--combined", dest="part", action="store_const", const="combined",
+                      help="install both, with one restart: what happens anyway when the package has a newer bootloader")
     sp.set_defaults(func=do_ota)
 
-    sp = commands.add_parser("package", help="make the factory image and the .tcfw again")
+    sp = commands.add_parser("package", help="make the factory image and the .seds again")
     mode(sp)
     sp.set_defaults(func=do_package)
 

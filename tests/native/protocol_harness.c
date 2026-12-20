@@ -28,7 +28,7 @@ int main(void)
         .flags = STATUS_HSE_OK | STATUS_CONFIRMED, .sysclk_hz = 48000000u, .slot = 1u, .boot_attempts = 2u,
         .adc_id = 0x0Bu, .adc_revision = 1u, .adc_error = 3u, .mx_errors = 4u, .mcu_temp_c = 31.5f, .vdd = 3.25f,
         .adc_frames = 1000u, .adc_crc_errors = 5u, .adc_inits = 6u, .samples = 77u,
-        .uid = {0x11111111u, 0x22222222u, 0x33333333u},
+        .uid = {0x11111111u, 0x22222222u, 0x33333333u}, .slot_version = {0x01000000u, PROTO_NO_VERSION},
     };
     const measure_sample_t sa = {
         .seq = 42u, .t_ms = 9999u, .faults = FAULT_CJ, .sensor = 0u, .tc_type = 3u, .cj_source = 1u, .range = 2u,

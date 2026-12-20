@@ -19,6 +19,19 @@ HOOKS = [
     ("Core/Src/main.c", "SysInit", "  board_clock_check();"),
     ("Core/Src/main.c", "2", "  fw_run(); /* App/Src/app.c, or HwTest/Src/main.c; never returns */"),
     ("Core/Src/main.c", "Error_Handler_Debug", "  board_error_handler();"),
+    # NMI: a flash ECC error that LaunchCore's guarded reads count (two
+    # bootloader copies); the application replaces the weak default.
+    ("Core/Src/stm32u5xx_it.c", "0", """/* The application replaces this (App/Src/app.c): a double ECC error in flash,
+ * a word torn by a power loss, is an NMI that it clears and counts for
+ * LaunchCore's guarded reads. Elsewhere (hardware test) an NMI stops here. */
+__attribute__((weak)) void board_nmi(void)
+{
+  while (1)
+  {
+  }
+}"""),
+    ("Core/Src/stm32u5xx_it.c", "NonMaskableInt_IRQn 0", "  board_nmi();"),
+    ("Core/Src/stm32u5xx_it.c", "NonMaskableInt_IRQn 1", "  /* board_nmi() returns once it has cleared a flash ECC error. */"),
 ]
 
 

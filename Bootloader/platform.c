@@ -1,15 +1,41 @@
 /* LaunchCore platform layer. The bootloader runs on the reset clock (MSI
- * 4 MHz), so it depends on neither the crystal nor the PLL. */
+ * 4 MHz), so it depends on neither the crystal nor the PLL. It is one of two
+ * copies that the first stage loads to RAM and starts there
+ * (linker_bootloader_ram.ld). Thermal protection (thermal_board.c) runs from
+ * platform_feed_watchdog(), which the storage driver and HAL_GetTick() call
+ * through long erase and write work; that also feeds the watchdog the first
+ * stage starts for a trial. */
 #include "board_config.h"
+#include "launchcore/bootloader_copies.h"
+#include "launchcore/read_guard.h"
+#include "launchcore/thermal.h"
+#include "thermal_board.h"
 #include "launchcore/drivers/cortex_m_dwt.h"
 #include "launchcore/platform.h"
 #include "launchcore/storage.h"
 #include "stm32u5xx_hal.h"
 
 extern const launchcore_storage_driver_t launchcore_board_storage_driver;
+extern const uint32_t g_pfnVectors[];
+
+_Static_assert(LAUNCHCORE_BOOTLOADER_RAM_BASE == BOARD_RAM_BOOTLOADER, "board_config.h and the LaunchCore config disagree");
+_Static_assert(LAUNCHCORE_FIRST_STAGE_HANDOFF == BOARD_RAM_HANDOFF, "board_config.h and the LaunchCore config disagree");
+
+/* A double ECC error in flash (a word torn by a power loss): clear it and
+ * count it, so the guarded read that met it sees it (launchcore/read_guard.h).
+ * The bootloader sets up nothing else that raises an NMI. */
+void NMI_Handler(void)
+{
+    launchcore_flash_ecc_nmi();
+}
 
 void platform_early_init(void)
 {
+    /* SystemInit() pointed VTOR at 0x08000000, the first stage: our own
+     * table, in RAM where the first stage put it. */
+    SCB->VTOR = (uint32_t)(uintptr_t)g_pfnVectors;
+    __DSB();
+    __ISB();
     platform_feed_watchdog();
     launchcore_dwt_init();
     launchcore_storage_set_driver(&launchcore_board_storage_driver);
@@ -18,15 +44,38 @@ void platform_early_init(void)
 void platform_clock_init(void) {}
 void platform_external_ram_init(void) {}
 void platform_external_flash_init(void) {}
-void platform_deinit_before_jump(void) { platform_feed_watchdog(); }
+void platform_deinit_before_jump(void)
+{
+    platform_feed_watchdog();
+#if LAUNCHCORE_THERMAL
+    thermal_board_stop(); /* ADC1 as after reset, for the application's own setup */
+#endif
+}
 bool platform_recovery_requested(void) { return false; }
 void platform_recovery_idle(void) { platform_feed_watchdog(); }
 uint32_t platform_get_reset_reason(void) { return RCC->CSR; }
-void platform_feed_watchdog(void) { IWDG->KR = 0xAAAAu; }
+void platform_feed_watchdog(void)
+{
+    IWDG->KR = 0xAAAAu;
+#if LAUNCHCORE_THERMAL
+    launchcore_thermal_boot_poll(); /* does nothing before the first reading or when re-entered */
+#endif
+}
 
 void platform_system_reset(void)
 {
     NVIC_SystemReset();
+}
+
+/* Nothing to rewrite: the new bootloader is in the other copy already, checked
+ * (CRC-32, SHA-256, and the signature in signing builds). Start it once on
+ * trial; the first stage comes back to this copy unless the application
+ * confirms it. */
+bool platform_flash_bootloader_image(uint32_t source_addr, uint32_t image_size)
+{
+    if (!launchcore_bootloader_copy_request_trial(source_addr, image_size)) return false;
+    NVIC_SystemReset();
+    return true;
 }
 
 static bool in_slot(uint32_t vector, uint32_t reset, uint32_t table, uint32_t base, uint32_t size)

@@ -40,7 +40,7 @@ are also sent unasked.
 
 | Type | Body |
 |---|---|
-| `01` STATUS | 68 bytes, below |
+| `01` STATUS | 76 bytes, below |
 | `02` SAMPLE | 48 bytes, below |
 | `03` CONFIG | 64 bytes, below |
 | `04` ACK | request type, status: 0 ok, 1 bad message, 2 bad value, 3 not possible now, 4 in use but not stored |
@@ -55,13 +55,31 @@ Host to board:
 | `81` GET | the type wanted: 01, 02, 03, 05 or 07 |
 | `82` SET_CONFIG | CONFIG |
 | `83` COMMAND | 1 reboot, 2 confirm image, 3 default settings, 4 trim current + f32 ohm, 5 zero thermocouple, 6 clear crash |
-| `86` OTA request | 1 begin + u32 size; 2 chunk + u32 offset + data (multiple of 16 except the last); 3 finish; 4 abort; 5 status |
+| `86` OTA request | 1 begin + u32 size + u8 kind; 2 chunk + u32 offset + data (multiple of 16 except the last); 3 finish + u8 more; 4 abort; 5 status |
 
 **STATUS**: u32 uptime ms, application version (major, minor, patch, 0 from the
 top byte down), bootloader version, reset flags (RCC_CSR), flags, clock Hz;
 u8 protocol version, slot, boot attempts, ADC ID, ADC revision, last ADC error,
 failed set-up steps, 0; f32 MCU °C, 3V3; u32 ADC frames, ADC CRC errors, ADC
-starts, readings; u32 × 3 UID.
+starts, readings; u32 × 3 UID; u32 × 2 version in slots A and B, FFFFFFFF where
+nothing can be started.
+
+STATUS flags: bit 0 crystal ok, 1 48 MHz, 2 boot info, 3 USB configured, 4 USB
+open, 5 SWD host, 6 crash record, 7 watchdog, 8 settings stored, 9 settings
+flash ok, 10 USB started, 11 image confirmed, 12 signed updates only, 13 chip
+at or above 70 °C, 14 this start follows a power-down for heat, 15 the
+bootloader slowed down for heat on this start, 16 critical (95 °C): the board
+is about to power down, 17 a first stage started a bootloader copy, 18 it is
+copy B (else A), 19 that copy is on its trial start.
+
+**OTA**: kind 0 is an application image linked for the target slot, kind 1 a
+LaunchCore bundle with a bootloader and nothing else. After finish the board
+restarts within a second. To install both with one restart, send the
+application first and finish it with more = 1, then the bootloader with more = 0;
+if that does not follow within 30 s, or is aborted, the board restarts into the
+new application. Status: 0 ok, 1 bad message, 2 not possible now (on trial), 3 wrong
+offset, 4 too large, 5 flash error, 6 rejected, 7 internal, 8 linked for the
+other slot, 9 bootloader not newer than the present one.
 
 **SAMPLE**: u32 sequence, time ms, faults; u8 sensor, thermocouple type, cold
 junction used, resistance range; f32 °C, µV, ohm, cold junction °C, ADC die °C,

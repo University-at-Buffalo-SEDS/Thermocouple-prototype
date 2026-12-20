@@ -67,7 +67,7 @@ pub fn version_text(v: u32) -> String {
 
 // ------------------------------------------------------------------- STATUS
 
-pub const STATUS_FLAGS: [(u32, &str); 13] = [
+pub const STATUS_FLAGS: [(u32, &str); 20] = [
     (1 << 0, "crystal ok"),
     (1 << 1, "48 MHz"),
     (1 << 2, "boot info"),
@@ -81,11 +81,24 @@ pub const STATUS_FLAGS: [(u32, &str); 13] = [
     (1 << 10, "USB started"),
     (1 << 11, "image confirmed"),
     (1 << 12, "signed updates only"),
+    (1 << 13, "chip hot"),
+    (1 << 14, "restarted after overheating"),
+    (1 << 15, "bootloader slowed for heat"),
+    (1 << 16, "critical: powering down"),
+    (1 << 17, "two bootloader copies"),
+    (1 << 18, "bootloader copy B"),
+    (1 << 19, "bootloader on trial"),
 ];
 pub const FLAG_HSE_OK: u32 = 1 << 0;
 pub const FLAG_CRASH: u32 = 1 << 6;
 pub const FLAG_CONFIRMED: u32 = 1 << 11;
 pub const FLAG_SIGNING: u32 = 1 << 12;
+pub const FLAG_HOT: u32 = 1 << 13;
+pub const FLAG_AFTER_THERMAL_SHUTDOWN: u32 = 1 << 14;
+pub const FLAG_CRITICAL: u32 = 1 << 16;
+pub const FLAG_TWO_COPIES: u32 = 1 << 17;
+pub const FLAG_COPY_B: u32 = 1 << 18;
+pub const FLAG_COPY_TRIAL: u32 = 1 << 19;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Status {
@@ -109,10 +122,14 @@ pub struct Status {
     pub adc_inits: u32,
     pub samples: u32,
     pub uid: [u32; 3],
+    /// Versions in slots A and B; [`NO_VERSION`] where nothing can be started.
+    pub slot_version: [u32; 2],
 }
 
+pub const NO_VERSION: u32 = u32::MAX;
+
 impl Status {
-    pub const SIZE: usize = 68;
+    pub const SIZE: usize = 76;
 
     pub fn decode(b: &[u8]) -> Result<Self> {
         ensure!(b.len() == Self::SIZE, "STATUS of {} bytes", b.len());
@@ -137,6 +154,7 @@ impl Status {
             adc_inits: u32_at(b, 48),
             samples: u32_at(b, 52),
             uid: [u32_at(b, 56), u32_at(b, 60), u32_at(b, 64)],
+            slot_version: [u32_at(b, 68), u32_at(b, 72)],
         })
     }
 
@@ -161,12 +179,39 @@ impl Status {
         for v in [self.adc_frames, self.adc_crc_errors, self.adc_inits, self.samples] {
             o.extend(v.to_le_bytes());
         }
-        self.uid.iter().for_each(|v| o.extend(v.to_le_bytes()));
+        self.uid.iter().chain(&self.slot_version).for_each(|v| o.extend(v.to_le_bytes()));
         o
     }
 
     pub fn slot_name(&self) -> &'static str {
         if self.slot == 0 { "A" } else { "B" }
+    }
+
+    /// What the thermal flags mean for the person at the bench, if anything.
+    pub fn thermal_warning(&self) -> Option<String> {
+        if self.flags & FLAG_CRITICAL != 0 {
+            Some(format!(
+                "The chip is at {:.1} °C, critical: the board is powering down and stays down until it cools.",
+                self.mcu_temp_c
+            ))
+        } else if self.flags & FLAG_HOT != 0 {
+            Some(format!("The chip is hot ({:.1} °C).", self.mcu_temp_c))
+        } else if self.flags & FLAG_AFTER_THERMAL_SHUTDOWN != 0 {
+            Some("The board restarted after powering down for heat.".into())
+        } else {
+            None
+        }
+    }
+
+    /// Which bootloader copy runs, for the details.
+    pub fn bootloader_copy_text(&self) -> &'static str {
+        match (self.flags & FLAG_TWO_COPIES != 0, self.flags & FLAG_COPY_B != 0, self.flags & FLAG_COPY_TRIAL != 0) {
+            (false, _, _) => "single bootloader (or no first stage)",
+            (true, false, false) => "copy A",
+            (true, true, false) => "copy B",
+            (true, false, true) => "copy A, on trial",
+            (true, true, true) => "copy B, on trial",
+        }
     }
 
     pub fn flag_names(&self) -> String {
@@ -557,10 +602,11 @@ impl OtaReply {
             1 => "bad message",
             2 => "not possible now (the running image is still on trial?)",
             3 => "wrong offset",
-            4 => "the image is too large for the slot",
+            4 => "the file is too large for its place in flash",
             5 => "flash error",
             6 => "image rejected: damaged, or its signature is missing or wrong",
             8 => "the image is linked for the other slot",
+            9 => "the board already has this bootloader or a newer one",
             _ => "internal error",
         }
     }
@@ -593,6 +639,22 @@ mod tests {
         assert_eq!((s.slot_name(), s.mcu_temp_c, s.vdd), ("B", 31.5, 3.25));
         assert_eq!(s.uid, [0x11111111, 0x22222222, 0x33333333]);
         assert_eq!(s.encode(), b);
+    }
+
+    #[test]
+    fn thermal_flags_warn() {
+        let mut s = Status { mcu_temp_c: 96.0, ..Default::default() };
+        assert_eq!(s.thermal_warning(), None);
+        s.flags = FLAG_HOT | FLAG_CRITICAL;
+        assert!(s.thermal_warning().unwrap().contains("96.0 °C, critical"));
+        s.flags = FLAG_HOT;
+        assert_eq!(s.thermal_warning().unwrap(), "The chip is hot (96.0 °C).");
+        s.flags = FLAG_AFTER_THERMAL_SHUTDOWN;
+        assert!(s.thermal_warning().unwrap().contains("restarted"));
+        s.flags = FLAG_TWO_COPIES | FLAG_COPY_B | FLAG_COPY_TRIAL;
+        assert_eq!(s.bootloader_copy_text(), "copy B, on trial");
+        // One name per bit, bits 0 to 19 in order (Common/Inc/protocol.h).
+        assert!(STATUS_FLAGS.iter().enumerate().all(|(i, (bit, _))| *bit == 1 << i));
     }
 
     #[test]
