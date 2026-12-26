@@ -97,6 +97,18 @@ class Layout(unittest.TestCase):
         self.assertEqual(value(header, "BOARD_RAM_HANDOFF"), value(header, "BOARD_RAM_BOOT_INFO") + 0x80)
         self.assertLessEqual(value(header, "BOARD_RAM_HANDOFF") + 16, value(header, "BOARD_RAM_CRASH"))
 
+    def test_flash_ecc_registers_match_cmsis(self):
+        """The guarded-read registers the board gives LaunchCore against ST's register header:
+        FLASH_ECCR, its ECCD and ECCC flags, and SYSF_ECC as the area no bootloader read touches."""
+        config = text("Bootloader/board_launchcore_config.h")
+        cmsis = text("Drivers/CMSIS/Device/ST/STM32U5xx/Include/stm32u535xx.h")
+        pos = lambda name: int(re.search(rf"#define FLASH_ECCR_{name}_Pos\s+\((\d+)UL\)", cmsis)[1])  # noqa: E731
+        self.assertEqual(int(re.search(r"#define LAUNCHCORE_FLASH_ECC_FOREIGN \(1u << (\d+)\)", config)[1]), pos("SYSF_ECC"))
+        flags = int(re.search(r"#define LAUNCHCORE_FLASH_ECC_FLAGS (0x[0-9A-F]+)u", config)[1], 16)
+        self.assertEqual(flags, (1 << pos("ECCD")) | (1 << pos("ECCC")))
+        self.assertIn("__IO uint32_t ECCR;             /*!< FLASH ECC register,                             Address offset: 0x30 */", cmsis)
+        self.assertEqual(int(re.search(r"#define LAUNCHCORE_FLASH_ECCR (0x[0-9A-F]+)u", config)[1], 16), 0x40022000 + 0x30)
+
     def test_rust_client_agrees(self):
         header = text("Bootloader/board_config.h")
         rust = {m[0]: int(m[1].replace("_", ""), 16)

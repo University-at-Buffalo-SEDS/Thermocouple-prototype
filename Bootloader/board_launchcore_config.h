@@ -26,6 +26,12 @@
 #define LAUNCHCORE_FLASH_ECCR 0x40022030u
 #define LAUNCHCORE_FLASH_ECC_FLAGS 0xC0000000u
 #define LAUNCHCORE_FLASH_ICACHE_CR 0x40030400u
+/* FLASH_ECCR SYSF_ECC (bit 22, RM0456 7.9; FLASH_ECCR_SYSF_ECC_Msk in
+ * stm32u535xx.h): the double error was in system flash, which a guarded read
+ * never touches. Then it is not the read's damage: the guard resets instead
+ * of taking the other copy. (LaunchCore's U5 auto-select has the same value;
+ * this board sets FLASH_ECCR itself, so it must give this too.) */
+#define LAUNCHCORE_FLASH_ECC_FOREIGN (1u << 22)
 
 /* Thermal protection (LaunchCore docs/thermal.md, Bootloader/thermal_board.c,
  * Common/Inc/thermal_u5.h). The STM32U535CEU6 is the suffix 6 part: junction
