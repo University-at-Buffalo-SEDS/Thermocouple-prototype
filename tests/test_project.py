@@ -1,5 +1,7 @@
 """Things that must agree across files, and what CubeMX may and may not change."""
+import io
 import json
+from contextlib import redirect_stdout
 import re
 import subprocess
 import sys
@@ -173,6 +175,13 @@ class HwTestList(unittest.TestCase):
         self.assertNotIn(".block_read", port)
         self.assertIn("storage", text("docs/hardware-tests.md"))
         self.assertIn("link_framing.c", text("HwTest/CMakeLists.txt"))
+        self.assertNotIn("sparkcore_dir.txt", text("HwTest/CMakeLists.txt"))  # the shim finds SparkCore
+        copy = port[port.index("static bool dma_copy"):port.index("/* ---", port.index("static bool dma_copy"))]
+        self.assertIn("HAL_DMA_Abort(&s_dma)", copy)
+        capture = port[port.index("static uint32_t adc_capture"):port.index("/* ---", port.index("static uint32_t adc_capture"))]
+        self.assertIn("HAL_DMA_Abort(&dma)", capture)
+        self.assertIn("HAL_DMA_DeInit(&dma)", capture)
+        self.assertIn("LL_ADC_REG_CONV_SINGLE", capture)  # ADC1 back to CubeMX's mode
 
     def test_no_vrefbuf_and_no_option_byte_writes(self):
         """SparkCore's hard rules over every source the hardware test image compiles, also
@@ -217,12 +226,25 @@ class HwTestList(unittest.TestCase):
         """tools/hwtest.py is SparkCore's tools/board_hwtest.py.example: no runner, protocol or
         selection logic of its own."""
         tool = text("tools/hwtest.py")
-        for name in ("def select", "def needs", "EXIT_", "json.loads"):
+        for name in ("def select", "def needs", "EXIT_", "def run_command"):
             self.assertNotIn(name, tool)
         self.assertRegex(text("cmake/sparkcore_fetch.cmake"), r"(?m)^set\(SPARKCORE_REF [0-9a-f]{40}\)")
         board = spark_board()
         example = board.sparkcore_dir / "tools" / "board_hwtest.py.example"
         self.assertEqual(tool, example.read_text(encoding="utf-8"))
+
+
+class HelpWithoutSparkCore(unittest.TestCase):
+    def test_short_list_from_board_json(self):
+        out = io.StringIO()
+        with mock.patch.object(build.hwtest, "find_sparkcore", side_effect=LookupError("none")), \
+                mock.patch.object(build.hwtest, "board", side_effect=AssertionError("would fetch")), \
+                redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            build.do_hwtest(build.UI("off"), build.parse_args(["hwtest", "-h"]))
+        self.assertEqual(stop.exception.code, 0)
+        for name in TEST_NAMES:
+            self.assertIn(f"--{name}", out.getvalue())
+        self.assertIn("is not here yet", out.getvalue())
 
 
 def hwtest_parser_for(board):

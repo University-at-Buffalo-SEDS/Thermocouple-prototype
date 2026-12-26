@@ -78,18 +78,25 @@ static bool dma_channel(DMA_HandleTypeDef *h, DMA_Channel_TypeDef *channel, uint
     return HAL_DMA_Init(h) == HAL_OK; /* polled: the channel's interrupt stays off */
 }
 
+/* The benchmark calls this in its timed loop, so channel 0 is set up once and
+ * kept: nothing else in this image uses GPDMA1, the channel is idle between
+ * calls (polled, interrupt off), and the image ends in a reset. */
 static bool dma_copy(void *dst, const void *src, size_t len)
 {
     static DMA_HandleTypeDef s_dma;
     static bool ready;
+    if (len == 0u || len >= 0x10000u) return false; /* GPDMA counts the block in bytes: at most 64 KiB - 1 */
     if (!ready) {
         ready = dma_channel(&s_dma, GPDMA1_Channel0, DMA_REQUEST_SW, DMA_MEMORY_TO_MEMORY, DMA_SINC_INCREMENTED,
                             DMA_SRC_DATAWIDTH_WORD, DMA_DEST_DATAWIDTH_WORD);
         if (!ready) return false;
     }
-    /* GPDMA counts the block in bytes (at most 64 KiB - 1). */
-    return len < 0x10000u && HAL_DMA_Start(&s_dma, (uint32_t)(uintptr_t)src, (uint32_t)(uintptr_t)dst, (uint32_t)len) == HAL_OK &&
-           HAL_DMA_PollForTransfer(&s_dma, HAL_DMA_FULL_TRANSFER, 100u) == HAL_OK;
+    if (HAL_DMA_Start(&s_dma, (uint32_t)(uintptr_t)src, (uint32_t)(uintptr_t)dst, (uint32_t)len) != HAL_OK) return false;
+    if (HAL_DMA_PollForTransfer(&s_dma, HAL_DMA_FULL_TRANSFER, 100u) == HAL_OK) return true;
+    /* Timeout or transfer error: make sure the channel is stopped before the
+     * next call (the HAL aborts on a timeout itself; then this is a no-op). */
+    if (s_dma.State == HAL_DMA_STATE_BUSY) (void)HAL_DMA_Abort(&s_dma);
+    return false;
 }
 
 /* ------------------------------------------------------------------ ADC */
@@ -104,33 +111,36 @@ static bool dma_copy(void *dst, const void *src, size_t len)
 static uint32_t adc_capture(uint16_t *buf, uint32_t samples, uint32_t rate_hz)
 {
     (void)rate_hz; /* one rate: the ADC converts back to back */
-    static DMA_HandleTypeDef s_dma;
-    static bool ready;
+    /* Channel 1 lives only for one capture: set up here, released at the end,
+     * so ADC1's DMA request is never left connected. */
+    DMA_HandleTypeDef dma;
     if (samples == 0u || samples * 4u >= 0x10000u) return 0u;
-    if (!ready) {
-        /* ADC1_DR is read as a word and stored as a halfword (the data is
-         * right-aligned, the upper half dropped). */
-        ready = dma_channel(&s_dma, GPDMA1_Channel1, GPDMA1_REQUEST_ADC1, DMA_PERIPH_TO_MEMORY, DMA_SINC_FIXED,
-                            DMA_SRC_DATAWIDTH_WORD, DMA_DEST_DATAWIDTH_HALFWORD);
-        if (!ready) return 0u;
-    }
+    /* ADC1_DR is read as a word and stored as a halfword (the data is
+     * right-aligned, the upper half dropped). */
+    if (!dma_channel(&dma, GPDMA1_Channel1, GPDMA1_REQUEST_ADC1, DMA_PERIPH_TO_MEMORY, DMA_SINC_FIXED,
+                     DMA_SRC_DATAWIDTH_WORD, DMA_DEST_DATAWIDTH_HALFWORD))
+        return 0u;
     ADC_ChannelConfTypeDef c = {
         .Channel = ADC_CHANNEL_VREFINT, .Rank = ADC_REGULAR_RANK_1, .SamplingTime = ADC_SAMPLETIME_814CYCLES,
         .SingleDiff = ADC_SINGLE_ENDED, .OffsetNumber = ADC_OFFSET_NONE,
     };
-    if (HAL_ADC_ConfigChannel(&hadc1, &c) != HAL_OK) return 0u;
+    if (HAL_ADC_ConfigChannel(&hadc1, &c) != HAL_OK) {
+        (void)HAL_DMA_DeInit(&dma);
+        return 0u;
+    }
     memset(buf, 0, samples * sizeof(buf[0]));
     /* No conversion runs here (HAL_ADC_Stop in board.c), so CONT and DMNGT may change. */
     LL_ADC_REG_SetContinuousMode(ADC1, LL_ADC_REG_CONV_CONTINUOUS);
     LL_ADC_REG_SetDataTransferMode(ADC1, LL_ADC_REG_DMA_TRANSFER_LIMITED);
     uint32_t got = 0u;
-    if (HAL_DMA_Start(&s_dma, (uint32_t)(uintptr_t)&ADC1->DR, (uint32_t)(uintptr_t)buf, samples * 4u) == HAL_OK) {
+    if (HAL_DMA_Start(&dma, (uint32_t)(uintptr_t)&ADC1->DR, (uint32_t)(uintptr_t)buf, samples * 4u) == HAL_OK) {
         if (HAL_ADC_Start(&hadc1) == HAL_OK &&
-            HAL_DMA_PollForTransfer(&s_dma, HAL_DMA_FULL_TRANSFER, 2u * samples / (ADC_RATE_HZ / 1000u) + 100u) == HAL_OK)
+            HAL_DMA_PollForTransfer(&dma, HAL_DMA_FULL_TRANSFER, 2u * samples / (ADC_RATE_HZ / 1000u) + 100u) == HAL_OK)
             got = samples;
         (void)HAL_ADC_Stop(&hadc1);
-        (void)HAL_DMA_Abort(&s_dma);
+        (void)HAL_DMA_Abort(&dma);
     }
+    (void)HAL_DMA_DeInit(&dma);
     /* Back to CubeMX's set-up: one conversion per start, result in DR. */
     LL_ADC_REG_SetContinuousMode(ADC1, LL_ADC_REG_CONV_SINGLE);
     LL_ADC_REG_SetDataTransferMode(ADC1, LL_ADC_REG_DR_TRANSFER);
