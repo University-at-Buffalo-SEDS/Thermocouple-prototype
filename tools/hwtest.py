@@ -1,90 +1,85 @@
-"""Hardware test firmware (HwTest/, docs/hardware-tests.md) on SEDS SparkCore:
-the tests and benchmarks of HwTest/board.json behind `./build.py hwtest`, and
-the command line of SparkCore's host tool that resets the board and shows its
-report over SWD."""
+"""Hardware tests on SEDS SparkCore (HwTest/): the board's tests, benchmarks and
+selections are in HwTest/board.json; the options, the selection, the host tool
+command line and the exit codes come from SparkCore (sparkcore.board,
+docs/host-tools.md there). This file only finds SparkCore.
+
+Copied from SparkCore's tools/board_hwtest.py.example into a board repository
+as tools/hwtest.py; keep it free of board logic.
+
+SparkCore is, in this order: the given checkout (./build.py hwtest --sparkcore
+DIR), $SPARKCORE_DIR, or the commit pinned in cmake/sparkcore_fetch.cmake
+(SPARKCORE_REF), cached in .deps/sparkcore-<commit>, where the HwTest CMake
+build looks too. The cache is fetched on first use."""
 
 from __future__ import annotations
 
-import json
+import os
+import re
+import shutil
+import subprocess
 import sys
-from dataclasses import dataclass
+import tempfile
 from pathlib import Path
-from typing import Iterable
+from typing import Optional
 
-ROOT = Path(__file__).resolve().parents[1]
-MANIFEST = ROOT / "HwTest" / "board.json"
-PROJECT = "TC-HwTest"
-BUILD_DIR = "HwTest"
-# SparkCore's host tool: 0 PASS, 1 FAIL, 3 INCOMPLETE, 4 no verdict.
-EXIT_TEXT = {0: "PASS", 1: "FAIL", 3: "INCOMPLETE"}
-
-
-@dataclass(frozen=True)
-class HwTest:
-    name: str
-    help: str
-    needs: str = ""  # external set-up; such tests are not part of --all
-    only_by_name: bool = False
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BOARD_DIR = REPO_ROOT / "HwTest"
+BUILD_DIR = "HwTest"  # under build/
+FETCH = REPO_ROOT / "cmake" / "sparkcore_fetch.cmake"
+URL = "https://github.com/University-at-Buffalo-SEDS/SEDSSparkCore.git"
 
 
-@dataclass(frozen=True)
-class Bench:
-    name: str
-    help: str
+def pinned_ref() -> str:
+    m = re.search(r"^set\(SPARKCORE_REF ([0-9a-f]{40})\)", FETCH.read_text(encoding="utf-8"), re.M)
+    if not m:
+        raise LookupError(f"{FETCH}: no set(SPARKCORE_REF <commit>) line")
+    return m.group(1)
 
 
-def _manifest() -> dict:
-    return json.loads(MANIFEST.read_text(encoding="utf-8"))
+def cache_dir() -> Path:
+    return REPO_ROOT / ".deps" / f"sparkcore-{pinned_ref()}"
 
 
-TESTS = tuple(HwTest(t["name"], t["help"], t.get("needs", ""), bool(t.get("only_by_name")))
-              for t in _manifest()["tests"])
-NAMES = tuple(test.name for test in TESTS)
-BENCHES = tuple(Bench(b["name"], b["help"]) for b in _manifest().get("benchmarks", []))
-BENCH_NAMES = tuple(b.name for b in BENCHES)
+def _usable(path: Path) -> bool:
+    return (path / "host" / "sparkcore" / "board.py").is_file() and (path / "cmake" / "sparkcore.cmake").is_file()
 
 
-def select(wanted: Iterable[str], everything: bool) -> list[str]:
-    """Chosen tests in manifest order. --all adds every test that needs no wiring."""
-    chosen = set(wanted)
-    if everything:
-        chosen |= {test.name for test in TESTS if not test.needs and not test.only_by_name}
-    return [name for name in NAMES if name in chosen]
+def _fetch(target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".sparkcore-", dir=target.parent))
+    try:
+        subprocess.run(["git", "clone", "--quiet", URL, str(tmp / "src")], check=True)
+        subprocess.run(["git", "-C", str(tmp / "src"), "checkout", "--quiet", pinned_ref()], check=True)
+        (tmp / "src").rename(target)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
-def select_benches(wanted: Iterable[str], everything: bool) -> list[str]:
-    chosen = set(wanted)
-    unknown = chosen - set(BENCH_NAMES)
-    if unknown:
-        raise ValueError(f"unknown benchmark {', '.join(sorted(unknown))}; there are: {', '.join(BENCH_NAMES)}")
-    return [name for name in BENCH_NAMES if everything or name in chosen]
+def find_sparkcore(given: Optional[Path] = None, fetch: bool = True) -> Path:
+    """The SparkCore checkout to use; LookupError when there is none (and fetch is off or fails)."""
+    for candidate in (given, os.environ.get("SPARKCORE_DIR")):
+        if candidate:
+            path = Path(candidate).expanduser().resolve()
+            if not _usable(path):
+                raise LookupError(f"{path} is not a SparkCore 0.2 (or newer) checkout")
+            return path
+    cache = cache_dir()
+    if not _usable(cache) and fetch:
+        try:
+            _fetch(cache)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise LookupError(f"could not fetch SparkCore {pinned_ref()[:12]} into {cache}: {error}") from None
+    if not _usable(cache):
+        raise LookupError(f"SparkCore {pinned_ref()[:12]} is not in {cache}; use --sparkcore DIR or a network")
+    return cache
 
 
-def needs(names: Iterable[str]) -> list[str]:
-    chosen = set(names)
-    return [f"{test.name}: {test.needs}" for test in TESTS if test.name in chosen and test.needs]
+def board(sparkcore: Optional[Path] = None, fetch: bool = True, dest_prefix: str = "hw_"):
+    """sparkcore.board.BoardTests for HwTest/board.json, from the SparkCore found."""
+    root = find_sparkcore(sparkcore, fetch)
+    host = str(root / "host")
+    if host not in sys.path:
+        sys.path.insert(0, host)
+    from sparkcore.board import BoardTests  # noqa: E402 (found at run time)
 
-
-def sparkcore_dir(build_dir: Path) -> Path:
-    """Where HwTest/CMakeLists.txt found SparkCore (pinned, or --sparkcore)."""
-    marker = build_dir / "sparkcore_dir.txt"
-    if not marker.is_file():
-        raise FileNotFoundError(f"{marker} is missing: build the hardware test first")
-    return Path(marker.read_text(encoding="utf-8").strip())
-
-
-def host_command(spark: Path, names: list[str], benches: list[str], plain: bool, follow: bool,
-                 connect: str = "", runs: Path = ROOT / "build" / BUILD_DIR / "runs") -> list[str]:
-    """SparkCore's `run`: resets the board through OpenOCD, shows the live
-    view (or plain text) and saves the run as text and JSON."""
-    cmd = [sys.executable, str(spark / "tools" / "sparkcore.py"), "run", "--board", str(MANIFEST.parent),
-           *names, "--runs", str(runs)]
-    if benches:
-        cmd += ["--bench", *benches]
-    if plain:
-        cmd.append("--plain")
-    if follow:
-        cmd.append("--follow")
-    if connect:
-        cmd += ["--connect", connect]
-    return cmd
+    return BoardTests(BOARD_DIR, root, dest_prefix)

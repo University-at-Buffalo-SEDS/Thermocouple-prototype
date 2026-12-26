@@ -22,3 +22,7 @@ static inline bool tc_within(int32_t value, int32_t target, int32_t tolerance)
 /* Src/port.c: the part of SRAM1/2 this image does not use (above the heap,
  * below the stack). */
 uintptr_t tc_free_ram(uint32_t *bytes);
+
+/* Src/bench_port.c: the hooks of SparkCore's benchmarks (HASH, CRC, GPDMA,
+ * ADC1, link framing, FMAC's interrupt line). */
+extern const spk_bench_port_t g_tc_bench_port;

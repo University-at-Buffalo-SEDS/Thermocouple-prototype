@@ -13,7 +13,6 @@
 #include "hwtest.h"
 
 #include "board_config.h"
-#include "hash.h"
 #include "sparkcore/swd_link.h"
 
 #include <string.h>
@@ -138,30 +137,6 @@ static bool sram_prepare(void)
     return true;
 }
 
-/* ------------------------------------------------------------------ benchmark hooks */
-
-#if SPARKCORE_BENCH_IRQ
-#include "sparkcore/bench.h"
-/* FMAC is not used on this board. */
-void FMAC_IRQHandler(void)
-{
-    spk_bench_irq_handler();
-}
-#endif
-
-/* The HASH unit takes at most 64 KiB - 1 per call through the HAL. */
-static bool sha256_hw(const uint8_t *data, size_t len, uint8_t digest[32])
-{
-    if (len > 0xFFFFu) return false;
-    return HAL_HASHEx_SHA256_Start(&hhash, data, (uint32_t)len, digest, 100u) == HAL_OK;
-}
-
-static const spk_bench_port_t s_bench_port = {
-    .sha256_hw = sha256_hw,
-    .irq_number = (int)FMAC_IRQn,
-    .irq_priority_bits = __NVIC_PRIO_BITS,
-};
-
 /* ------------------------------------------------------------------ start */
 
 static const spk_port_ops_t s_ops = {
@@ -191,7 +166,7 @@ void fw_run(void)
         .regions = s_regions,
         .region_count = sizeof(s_regions) / sizeof(s_regions[0]),
         .ops = &s_ops,
-        .bench_port = &s_bench_port,
+        .bench_port = &g_tc_bench_port, /* Src/bench_port.c */
         .report = &s_report,
     };
     spk_run(&board);

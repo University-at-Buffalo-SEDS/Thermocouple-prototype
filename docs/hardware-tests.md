@@ -3,9 +3,12 @@
 A small separate firmware (`HwTest/`) that tests the board itself before the
 main firmware goes on. It is built on SEDS SparkCore (pinned in
 `cmake/sparkcore_fetch.cmake`), the test framework every SEDS board shares: its
-runner, result lines, sweeps, benchmarks and host tool. The board keeps its
-tests (`HwTest/Src/test_*.c`), their list in `HwTest/board.json` and the port in
-`HwTest/Src/port.c`. It has no bootloader, and it needs only the ST-Link on
+runner, result lines, sweeps, benchmarks, host tool and the options of
+`./build.py hwtest` itself. The board keeps only its tests
+(`HwTest/Src/test_*.c`), their list in `HwTest/board.json` and the port in
+`HwTest/Src/port.c` and `bench_port.c`; `tools/hwtest.py` only finds SparkCore
+(`--sparkcore DIR`, `$SPARKCORE_DIR`, or the pinned commit, fetched into
+`.deps/` on first use). It has no bootloader, and it needs only the ST-Link on
 J5: the report comes over SWD. It uses the same CubeMX set-up code as the
 application, so an `.ioc` edit applies to both.
 
@@ -47,9 +50,9 @@ Each run is saved in `build/HwTest/runs/` as text and as JSON, with the
 firmware version and every measured value. SparkCore reopens and compares them:
 
 ```sh
-python3 .deps/sparkcore-v0.1.1/tools/sparkcore.py view build/HwTest/runs/<run>.json
-python3 .deps/sparkcore-v0.1.1/tools/sparkcore.py compare <old>.json <new>.json
-python3 .deps/sparkcore-v0.1.1/tools/sparkcore.py sim --board HwTest --hang adc   # no board needed
+python3 .deps/sparkcore-<commit>/tools/sparkcore.py view build/HwTest/runs/<run>.json
+python3 .deps/sparkcore-<commit>/tools/sparkcore.py compare <old>.json <new>.json
+python3 .deps/sparkcore-<commit>/tools/sparkcore.py sim --board HwTest --hang adc   # no board needed
 ```
 
 `--no-tui` prints plain text instead, as does a run without a terminal (a
@@ -130,6 +133,18 @@ got, which tells a missing cable from a bad D+ or D− joint.
 ## Benchmarks
 
 `--bench cpu memory` or `--all-bench` adds SparkCore's benchmarks; they run only
-after every test passed. This board has `cpu` (SparkMark), `memory` (SRAM1/2,
-SRAM4 and flash, with and without the ICACHE), `crypto` (SHA-256 in the HASH
-unit against software), `math` and `irq` (FMAC's unused interrupt line).
+after every test passed. This board has:
+
+| benchmark | what it measures here |
+|---|---|
+| `cpu` | SparkMark, per second and per MHz |
+| `memory` | SRAM1/2, SRAM4 and flash, with and without the ICACHE |
+| `crypto` | SHA-256 in the HASH unit and CRC-32 in the CRC unit against software; AES-128 in software (no unit) |
+| `math` | float FIR, biquad, FFT; Q15 dot product |
+| `irq` | interrupt latency on FMAC's unused interrupt line |
+| `dma` | GPDMA1 memory-to-memory copy of 4 KiB against `memcpy` |
+| `adc` | ADC1 converting VREFINT back to back into a buffer by GPDMA (about 19 kS/s at the 814.5-cycle sampling time VREFINT needs), then block statistics. The reference is the VREF+ pin; the chip's internal reference buffer is never used. ADC1 is set back to single conversions afterwards. |
+| `frame` | the link framing of USB and SWD (header, payload, CRC-32): encode and decode of a 64-byte payload |
+| `storage` | not applicable: the board has no SD card (SparkCore's storage benchmark needs one) |
+
+The hooks are in `HwTest/Src/bench_port.c`.

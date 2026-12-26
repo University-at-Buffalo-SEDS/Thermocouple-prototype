@@ -40,8 +40,11 @@
   "benchmarks": [
     {"name": "cpu", "help": "SparkMark integer score, per second and per MHz."},
     {"name": "memory", "help": "Read, write and exec speed of SRAM1/2, SRAM4 and internal flash, with and without the ICACHE."},
-    {"name": "crypto", "help": "SHA-256 in the HASH unit against software; AES-128 and CRC-32 in software."},
+    {"name": "crypto", "help": "SHA-256 in the HASH unit and CRC-32 in the CRC unit against software; AES-128 in software (no unit)."},
     {"name": "math", "help": "Float FIR, biquad and FFT; Q15 dot product."},
-    {"name": "irq", "help": "Interrupt latency from a software-triggered line (FMAC, unused on this board)."}
+    {"name": "irq", "help": "Interrupt latency from a software-triggered line (FMAC, unused on this board)."},
+    {"name": "dma", "help": "GPDMA1 memory-to-memory copy of 4 KiB against memcpy."},
+    {"name": "adc", "help": "ADC1 converting VREFINT back to back into a buffer by GPDMA (reference: the VREF+ pin; the internal reference buffer is never used), then block statistics."},
+    {"name": "frame", "help": "The link framing of USB and SWD (header, payload, CRC-32): encode and decode a 64-byte payload."}
   ]
 }

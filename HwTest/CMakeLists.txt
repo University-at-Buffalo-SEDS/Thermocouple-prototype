@@ -33,8 +33,9 @@ sparkcore_add_hwtest(${CMAKE_PROJECT_NAME}
 
 # CubeMX's own list of sources, so peripherals added in the .ioc are included.
 add_subdirectory("${ROOT}/cmake/stm32cubemx" cubemx)
-set(_own Src/port.c Src/test_mcu.c Src/test_analog.c Src/test_io.c
-    "${ROOT}/Common/Src/board.c" "${ROOT}/Common/Src/ads122s14.c" "${ROOT}/Common/Src/usb_cdc.c")
+set(_own Src/port.c Src/bench_port.c Src/test_mcu.c Src/test_analog.c Src/test_io.c
+    "${ROOT}/Common/Src/board.c" "${ROOT}/Common/Src/ads122s14.c" "${ROOT}/Common/Src/usb_cdc.c"
+    "${ROOT}/Common/Src/link_framing.c")
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${_own})
 set_source_files_properties(${_own} PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE Inc "${ROOT}/Common/Inc" "${ROOT}/Bootloader")
