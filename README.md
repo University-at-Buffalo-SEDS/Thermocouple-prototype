@@ -92,7 +92,7 @@ too, with one restart; `--application` or "Firmware" leaves it out. Only a highe
 version counts, so raise it with `--bootloader-version`, or in `CMakeLists.txt`
 for good.
 
-There are two bootloader copies behind a small first stage (LaunchCore 4,
+There are two bootloader copies behind a small first stage (LaunchCore 4.1,
 `docs/two_bootloader_copies.md` there). A new bootloader goes into the copy that
 does not run. At the restart the running one checks it, signature included, and
 has the first stage start it once on trial (with a 32 s watchdog); the
@@ -105,6 +105,11 @@ the copy addresses, the hand-off at 0x20000080 and the RAM address are frozen
 once boards carry them. Keep the option bits SRAM_RST and SRAM2_RST at their
 factory value and never set RCC_BDCR.LSIPREDIV: the hand-off and the trial
 watchdog depend on them.
+
+A flash word torn by a power loss (a cut metadata commit or OTA write) is a
+double ECC error. The bootloader (LaunchCore 4.1, `docs/flash_ecc.md` there)
+reads storage only inside its read guard: such a read comes back as zeros,
+so the other metadata page or slot is used instead of a hang in the NMI.
 
 Thermal protection (LaunchCore 3.3, `docs/thermal.md` there) watches the chip's
 own temperature sensor. The STM32U535CEU6 may run its junction at up to 105 °C,

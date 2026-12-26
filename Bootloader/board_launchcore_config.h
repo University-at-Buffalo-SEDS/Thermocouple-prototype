@@ -18,8 +18,11 @@
 #define LAUNCHCORE_BOOTLOADER_RAM_BASE 0x20004000u
 /* A flash word torn by a power loss is a double ECC error: an NMI, and the
  * read may even give the stored data (RM0456 7.3.2). FLASH_ECCR, its ECCD and
- * ECCC flags, and ICACHE_CR (the application turns the ICACHE on); NMI_Handler
- * calls launchcore_flash_ecc_nmi() in the bootloader and the application. */
+ * ECCC flags, and ICACHE_CR (the application turns the ICACHE on). In the
+ * bootloader, LaunchCore 4.1's main.c guards every storage read and brings
+ * its own NMI_Handler (a torn word reads as zeros: the other metadata page or
+ * slot is used); in the application, Core/Src/stm32u5xx_it.c's NMI_Handler
+ * calls launchcore_flash_ecc_nmi(). */
 #define LAUNCHCORE_FLASH_ECCR 0x40022030u
 #define LAUNCHCORE_FLASH_ECC_FLAGS 0xC0000000u
 #define LAUNCHCORE_FLASH_ICACHE_CR 0x40030400u

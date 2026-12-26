@@ -28,7 +28,7 @@ include(cmake/own_linker_script.cmake)
 # ------------------------------------------------------------------ options
 option(ENABLE_BOARD_WATCHDOG "Start the independent watchdog (4 s)" ON)
 set(LAUNCHCORE_APP_VERSION "1.0.0" CACHE STRING "Application version (M.m.p)")
-set(TC_BOOTLOADER_VERSION "3" CACHE STRING "Bootloader version; a board installs only a higher one than it has")
+set(TC_BOOTLOADER_VERSION "4" CACHE STRING "Bootloader version; a board installs only a higher one than it has")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(_signing_default OFF)
 else()

@@ -7,7 +7,6 @@
  * stage starts for a trial. */
 #include "board_config.h"
 #include "launchcore/bootloader_copies.h"
-#include "launchcore/read_guard.h"
 #include "launchcore/thermal.h"
 #include "thermal_board.h"
 #include "launchcore/drivers/cortex_m_dwt.h"
@@ -21,13 +20,11 @@ extern const uint32_t g_pfnVectors[];
 _Static_assert(LAUNCHCORE_BOOTLOADER_RAM_BASE == BOARD_RAM_BOOTLOADER, "board_config.h and the LaunchCore config disagree");
 _Static_assert(LAUNCHCORE_FIRST_STAGE_HANDOFF == BOARD_RAM_HANDOFF, "board_config.h and the LaunchCore config disagree");
 
-/* A double ECC error in flash (a word torn by a power loss): clear it and
- * count it, so the guarded read that met it sees it (launchcore/read_guard.h).
- * The bootloader sets up nothing else that raises an NMI. */
-void NMI_Handler(void)
-{
-    launchcore_flash_ecc_nmi();
-}
+/* No NMI_Handler here: LaunchCore 4.1's bootloader main.c has its own
+ * (docs/flash_ecc.md there). A double ECC error in user flash during one of
+ * its guarded storage reads is cleared and counted and the read comes back
+ * zeroed; any other NMI resets instead of looping. The startup file's
+ * NMI_Handler entry is weak, so that one is linked. */
 
 void platform_early_init(void)
 {
