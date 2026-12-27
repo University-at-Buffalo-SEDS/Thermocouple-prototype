@@ -183,14 +183,14 @@ class HwTestList(unittest.TestCase):
         self.assertIn("HAL_DMA_DeInit(&dma)", capture)
         self.assertIn("LL_ADC_REG_CONV_SINGLE", capture)  # ADC1 back to CubeMX's mode
 
-    def test_no_vrefbuf_and_no_option_byte_writes(self):
+    def test_no_option_byte_writes(self):
         """SparkCore's hard rules over every source the hardware test image compiles, also
-        without SparkCore here (its own check, sparkcore.safety, runs below when it is)."""
-        vrefbuf = re.compile(r"VREFBUF|0x4600740|0x5600740|RCC_APB3ENR_VREFEN", re.IGNORECASE)
+        without SparkCore here (its own check, sparkcore.safety, runs below when it is).
+        The VREFBUF rule is the H7 Prototype's (its VREF+ is driven by a REF3430), not this
+        board's."""
         option = re.compile(r"OPTKEYR|OPTSTRT|OB_Unlock|OBProgram|OB_Launch|0x08192A3B|0x4C5D6E7F", re.IGNORECASE)
         for path in HWTEST_SOURCES:
             for n, line in enumerate(text(path).splitlines(), 1):
-                self.assertNotRegex(line, vrefbuf, f"{path}:{n}")
                 self.assertNotRegex(line, option, f"{path}:{n}")
         board = spark_board()
         sys.path.insert(0, str(board.sparkcore_dir / "host"))

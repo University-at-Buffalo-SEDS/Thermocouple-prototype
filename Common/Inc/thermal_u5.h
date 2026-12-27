@@ -6,8 +6,7 @@
  * Sensor: the ADC1 temperature sensor channel with the factory calibration
  * (DS14217 table 16: TS_CAL1 at 30 C, TS_CAL2 at 130 C, VREFINT_CAL, all 14-bit
  * raw values taken at VDDA = VREF+ = 3.0 V). VREF+ is tied to VDDA on this
- * board, so the real reference comes from the VREFINT reading. VREFBUF is never
- * touched.
+ * board, so the real reference comes from the VREFINT reading.
  *
  * Power down: a marker in TAMP backup register 31 ("THOT"), the independent
  * watchdog at about 4 s, then Standby. The watchdog keeps running in Standby
