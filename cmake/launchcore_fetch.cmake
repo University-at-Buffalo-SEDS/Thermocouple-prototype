@@ -4,7 +4,7 @@ include(FetchContent)
 if(POLICY CMP0169)
     cmake_policy(SET CMP0169 OLD)
 endif()
-set(_lc_tag ae6c7b281a79af5988c7dda25e958274aad1377d) # v4.1.0
+set(_lc_tag 543945e794f554992fa5fc14d618431e30c3a11c) # v4.2.0
 set(_lc_cache "${CMAKE_SOURCE_DIR}/.deps/launchcore-${_lc_tag}")
 if(NOT FETCHCONTENT_SOURCE_DIR_SEDSLAUNCHCORE AND EXISTS "${_lc_cache}/cmake/launchcore_stm32.cmake")
     set(FETCHCONTENT_SOURCE_DIR_SEDSLAUNCHCORE "${_lc_cache}")
