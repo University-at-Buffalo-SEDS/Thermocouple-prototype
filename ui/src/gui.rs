@@ -938,16 +938,16 @@ impl App {
         });
     }
 
-    fn layout(&mut self, ctx: &egui::Context) {
+    fn layout(&mut self, ui: &mut egui::Ui) {
         let panel = |fill, margin: f32| egui::Frame::new().fill(colour(fill)).inner_margin(margin);
-        if ctx.content_rect().width() >= RAIL_FROM_WIDTH {
-            egui::SidePanel::left("rail")
-                .exact_width(RAIL_WIDTH)
+        if ui.ctx().content_rect().width() >= RAIL_FROM_WIDTH {
+            egui::Panel::left("rail")
+                .exact_size(RAIL_WIDTH)
                 .resizable(false)
                 .frame(panel(BAR, GROUP_GAP))
-                .show(ctx, |ui| self.navigation(ui));
+                .show(ui, |ui| self.navigation(ui));
         } else {
-            egui::TopBottomPanel::top("tabs").frame(panel(BAR, GAP)).show(ctx, |ui| {
+            egui::Panel::top("tabs").frame(panel(BAR, GAP)).show(ui, |ui| {
                 egui::ScrollArea::horizontal().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for tab in TABS {
@@ -957,13 +957,13 @@ impl App {
                 });
             });
         }
-        egui::TopBottomPanel::top("header")
+        egui::Panel::top("header")
             .show_separator_line(false)
             .frame(panel(PAGE, PADDING))
-            .show(ctx, |ui| self.header(ui));
+            .show(ui, |ui| self.header(ui));
         let mut page = panel(PAGE, PADDING);
         page.inner_margin.top = 0;
-        egui::CentralPanel::default().frame(page).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(page).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt(self.tab.title()).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = GROUP_GAP;
                 match self.tab {
@@ -984,23 +984,23 @@ struct Screenshots {
     next: usize,
     ready_at: std::time::Instant,
     asked: bool,
+    /// Where the screenshot callback leaves the picture for the next frame.
+    picture: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
 }
 
 impl Screenshots {
     fn new(folder: PathBuf) -> Self {
         // Long enough for the simulated board to draw a curve.
         let ready_at = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        Self { folder, next: 0, ready_at, asked: false }
+        Self { folder, next: 0, ready_at, asked: false, picture: Default::default() }
     }
 
     fn step(&mut self, ctx: &egui::Context, tab: &mut Tab) {
         ctx.request_repaint();
-        let picture = ctx.input(|i| {
-            i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None })
-        });
+        let picture = self.picture.lock().ok().and_then(|mut p| p.take());
         if let Some(p) = picture {
             let path = self.folder.join(format!("{}.png", TABS[self.next].title().to_lowercase()));
-            let [w, h] = p.size.map(|v| v as u32);
+            let [w, h] = p.resolution().map(|v| v as u32);
             if let Err(e) = image::save_buffer(&path, p.as_raw(), w, h, image::ExtendedColorType::Rgba8) {
                 eprintln!("{}: {e}", path.display());
             }
@@ -1014,19 +1014,27 @@ impl Screenshots {
         *tab = *now;
         if !self.asked && std::time::Instant::now() > self.ready_at {
             self.asked = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            let (slot, repaint) = (self.picture.clone(), ctx.clone());
+            let done = egui::ScreenshotCallback::new(move |image| {
+                if let Ok(mut p) = slot.lock() {
+                    *p = Some(image);
+                }
+                repaint.request_repaint();
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(done));
         }
     }
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         self.receive();
         if let Some(mut s) = self.screenshots.take() {
             s.step(ctx, &mut self.tab);
             self.screenshots = Some(s);
         }
-        self.layout(ctx);
+        self.layout(ui);
         if self.wanted {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
@@ -1049,7 +1057,7 @@ mod tests {
                 for tab in TABS {
                     app.tab = tab;
                     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 700.0)));
-                    let _ = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |ctx| app.layout(ctx));
+                    ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.layout(ui)).textures_delta.clear();
                 }
             }
         };
